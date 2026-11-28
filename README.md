@@ -9,7 +9,7 @@ Native macOS Swift bridge connecting **Antigravity** to **Google Gemini Desktop 
 - macOS 13+
 - Swift 5.10+ (Xcode or Command Line Tools)
 - Google Gemini Desktop (`Gemini.app`) installed and signed in
-- macOS Accessibility permission for `AgyGeminiDaemon.app`
+- macOS **Device Control and Data Access** (macOS 27+) or **Accessibility** (macOS 13–26) permission for `AgyGeminiDaemon.app`
 
 ## Quick Start
 
@@ -20,10 +20,12 @@ Native macOS Swift bridge connecting **Antigravity** to **Google Gemini Desktop 
 ```
 
 This builds and signs:
+
 - `build/AgyGeminiDaemon.app` — menu-bar daemon (status indicator + notifications when `Gemini.app` needs confirmation or finishes a task)
 - `build/agy-gemini` — CLI and stdio MCP server
 
 > **Tip (macOS Accessibility stability):** `build-app.sh` ad-hoc signs (`CODESIGN_IDENTITY=-`) by default, which can require removing and re-adding Accessibility permission after rebuilds. To keep Accessibility permission stable across rebuilds, create a self-signed Code Signing certificate in Keychain Access and run:
+>
 > ```bash
 > CODESIGN_IDENTITY="Your Cert Name" ./scripts/build-app.sh
 > ```
@@ -35,7 +37,7 @@ This builds and signs:
 ./build/agy-gemini doctor
 ```
 
-Enable `build/AgyGeminiDaemon.app` in **System Settings → Privacy & Security → Accessibility**, make sure `Gemini.app` is running (and the macOS screen is unlocked), and restart if needed (`./build/agy-gemini service restart`). Re-run `./build/agy-gemini doctor` until `"ready": true`.
+Enable `build/AgyGeminiDaemon.app` in **System Settings → Privacy & Security → Device Control and Data Access** on macOS 27+ (or **Accessibility** on macOS 13–26), make sure `Gemini.app` is running (and the macOS screen is unlocked), and restart if needed (`./build/agy-gemini service restart`). Re-run `./build/agy-gemini doctor` until `"ready": true`.
 
 ### 3. Register in Antigravity
 
@@ -68,11 +70,11 @@ Reload or restart Antigravity (or reconnect MCP servers) after editing `mcp_conf
 ### Runtime Flows
 
 - **Async Task & confirmations (`needs_attention`):** `gemini_task` returns a `taskId` immediately (unless `wait: true`), then `gemini_wait(task_id, wait_seconds)` blocks with live progress until `completed` or `needs_attention`. When `Gemini.app` displays a confirmation card, the daemon pauses in `needs_attention` and sends a macOS notification (clicking it focuses that chat)—approve in `Gemini.app`, then call `gemini_wait` again to capture the reply.
-- **First-time workspace folder access (`folder_permission_required`):** If `workspace` is not yet authorized in `Gemini.app`'s Folders menu, `Gemini.app` prompts *"Allow Gemini to access files in `<folder>`?"* and the task fails with `folder_permission_required`. Click **Allow** in `Gemini.app` and retry.
+- **First-time workspace folder access (`folder_permission_required`):** If `workspace` is not yet authorized in `Gemini.app`'s Folders menu, `Gemini.app` prompts _"Allow Gemini to access files in `<folder>`?"_ and the task fails with `folder_permission_required`. Click **Allow** in `Gemini.app` and retry.
 
 ## Examples
 
-From Antigravity, ask naturally (e.g., *"Ask Gemini in Chat mode to review this mockup"* or *"Run a Gemini Task on this workspace to audit unused exports"*), or invoke the CLI directly:
+From Antigravity, ask naturally (e.g., _"Ask Gemini in Chat mode to review this mockup"_ or _"Run a Gemini Task on this workspace to audit unused exports"_), or invoke the CLI directly:
 
 ```bash
 # Inspect chats and authorized folders right after `doctor` passes
@@ -89,30 +91,11 @@ From Antigravity, ask naturally (e.g., *"Ask Gemini in Chat mode to review this 
 
 ## Optional: Expose `AGENTS.md` & Skills to `Gemini.app`
 
-`agy-gemini context-mcp` is a standalone, stateless stdio MCP server you can add as a custom local MCP server in `Gemini.app`:
+Add `/path/to/agy-gemini/scripts/context-mcp.sh` as a custom local MCP server in `Gemini.app` (no args) to expose `get_agents_md`, `list_skills`, and `read_skill`:
 
-- **Command:** `/path/to/agy-gemini/build/agy-gemini`
-- **Args:** `context-mcp`
-
-It exposes `get_agents_md`, `list_skills`, and `read_skill` (plus matching MCP resources and prompts) from:
-- `~/.gemini/AGENTS.md` (override with `GEMINI_AGENTS_PATH`)
-- Skills roots (in precedence order): colon-separated `GEMINI_SKILLS_DIRS` → `GEMINI_SKILLS_CONFIG` / `~/.gemini/config/skills.json` → default fallback `~/.agents/skills` and `~/.gemini/skills`. Each path may point to a directory of skills or a single skill directory containing `SKILL.md`.
-
-Example `~/.gemini/config/skills.json`:
-
-```json
-{
-  "entries": [
-    { "path": "~/.agents/skills" },
-    { "path": "~/.gemini/skills" }
-  ]
-}
-```
-
-```bash
-# Example: include specific plugin skills alongside global skills
-GEMINI_SKILLS_DIRS="~/.agents/skills:~/.gemini/config/plugins/my-plugin/skills/my-skill" ./build/agy-gemini context-mcp
-```
+- **Agents file:** `~/.gemini/AGENTS.md` (override with `GEMINI_AGENTS_PATH`)
+- **Skills roots:** When `GEMINI_SKILLS_DIRS` is unset, `scripts/context-mcp.sh` auto-discovers existing `~/.gemini/config/plugins/*/skills`, `~/.agents/skills`, and `~/.gemini/skills` into `GEMINI_SKILLS_DIRS` before running `build/agy-gemini context-mcp`.
+- **Custom config:** To use `GEMINI_SKILLS_CONFIG` / `~/.gemini/config/skills.json` (`{"entries": [{"path": "..."}]}`) instead of auto-discovery, run `/path/to/agy-gemini/build/agy-gemini` with args `context-mcp` directly (or set `GEMINI_SKILLS_DIRS`).
 
 ## Security & Trust Model
 
@@ -134,10 +117,11 @@ swift build && swift run agy-gemini-tests
 ```
 
 **State & logs:**
+
 - State, socket & logs: `~/.local/share/agy-gemini` (`daemon.sock`, `tasks/`, `idem/`, `logs/daemon.stdout.log`, `logs/daemon.stderr.log`), overridable via `AGY_GEMINI_ROOT` or `--root <dir>`
 - LaunchAgent plist: `~/Library/LaunchAgents/local.agy-gemini.daemon.plist`
 
-**Accessibility stuck after rebuild:** In **System Settings → Privacy & Security → Accessibility**, remove (`-`) and re-add (`+`) `build/AgyGeminiDaemon.app`, then run `./build/agy-gemini service restart`.
+**Accessibility stuck after rebuild:** In **System Settings → Privacy & Security → Device Control and Data Access** (macOS 27+) or **Accessibility** (macOS 13–26), remove (`-`) and re-add (`+`) `build/AgyGeminiDaemon.app`, then run `./build/agy-gemini service restart`.
 
 ## License
 
