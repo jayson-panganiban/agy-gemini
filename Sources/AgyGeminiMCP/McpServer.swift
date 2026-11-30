@@ -4,9 +4,8 @@ import Foundation
 
 /// Pure Swift stdlib-only stdio JSON-RPC 2.0 MCP server (`2025-11-25` & `2025-06-18`).
 final class McpStdioServer: @unchecked Sendable {
-    static let supportedVersions: Set<String> = ["2025-11-25", "2025-06-18"]
-    static let defaultVersion = "2025-06-18"
-    static let maxLineBytes = 512 * 1024
+    static let supportedVersions = JsonRpcStdioTransport.supportedVersions
+    static let defaultVersion = JsonRpcStdioTransport.defaultVersion
     static let maxInFlight = 12
 
     private final class CancelFlag: @unchecked Sendable {
@@ -32,10 +31,7 @@ final class McpStdioServer: @unchecked Sendable {
     }
 
     private let client: UnixSocketClient
-    private let stateDir: URL
-    private let inFD: Int32
-    private let outFD: Int32
-    private let writeLock = NSLock()
+    private let transport: JsonRpcStdioTransport
     private let stateLock = NSLock()
     private let workQueue = DispatchQueue(label: "local.agy-gemini.mcp.workers", attributes: .concurrent)
     private let workerGroup = DispatchGroup()
@@ -43,11 +39,9 @@ final class McpStdioServer: @unchecked Sendable {
     private var inFlight: [String: CancelFlag] = [:]
     private var shutdown = false
 
-    init(socketURL: URL, stateDir: URL, inFD: Int32, outFD: Int32) {
+    init(socketURL: URL, inFD: Int32, outFD: Int32) {
         self.client = UnixSocketClient(socketURL: socketURL)
-        self.stateDir = stateDir
-        self.inFD = inFD
-        self.outFD = outFD
+        self.transport = JsonRpcStdioTransport(inFD: inFD, outFD: outFD, logTag: AppConstants.serverName)
     }
 
     // MARK: - Tool Schemas
@@ -163,56 +157,8 @@ final class McpStdioServer: @unchecked Sendable {
     // MARK: - Main Loop
 
     func serve() -> Int32 {
-        signal(SIGPIPE, SIG_IGN)
-        var lineBuf = Data()
-        var chunk = [UInt8](repeating: 0, count: 4096)
-        var droppingOversized = false
-
-        while true {
-            let n = Darwin.read(inFD, &chunk, chunk.count)
-            if n < 0 {
-                if errno == EINTR { continue }
-                break
-            }
-            if n == 0 {
-                if !droppingOversized && !lineBuf.isEmpty {
-                    processRawLine(lineBuf)
-                }
-                break
-            }
-
-            var start = 0
-            while start < n {
-                if let nlOffset = chunk[start..<n].firstIndex(of: 0x0A) {
-                    if droppingOversized {
-                        droppingOversized = false
-                        lineBuf.removeAll(keepingCapacity: true)
-                    } else {
-                        let partCount = nlOffset - start
-                        if lineBuf.count + partCount > Self.maxLineBytes {
-                            lineBuf.removeAll(keepingCapacity: true)
-                            sendFrame(makeError(id: nil, code: -32600, message: "Invalid Request: frame too large"))
-                        } else {
-                            lineBuf.append(contentsOf: chunk[start..<nlOffset])
-                            processRawLine(lineBuf)
-                            lineBuf.removeAll(keepingCapacity: true)
-                        }
-                    }
-                    start = nlOffset + 1
-                } else {
-                    if !droppingOversized {
-                        let partCount = n - start
-                        if lineBuf.count + partCount > Self.maxLineBytes {
-                            droppingOversized = true
-                            lineBuf.removeAll(keepingCapacity: true)
-                            sendFrame(makeError(id: nil, code: -32600, message: "Invalid Request: frame too large"))
-                        } else {
-                            lineBuf.append(contentsOf: chunk[start..<n])
-                        }
-                    }
-                    start = n
-                }
-            }
+        transport.readLoop { line in
+            processRawLine(line)
         }
 
         // Clean EOF shutdown: wake blocking workers immediately, let fast workers finish flushing.
@@ -491,6 +437,9 @@ final class McpStdioServer: @unchecked Sendable {
         }
         let flag = CancelFlag(isBlocking: isBlocking)
         stateLock.lock()
+        if let existing = inFlight[key] {
+            existing.cancel()
+        }
         inFlight[key] = flag
         stateLock.unlock()
 
@@ -568,8 +517,9 @@ final class McpStdioServer: @unchecked Sendable {
                 return (true, ["ok": false, "error": resp.error ?? "list_folders_failed", "message": resp.message ?? "Failed to list folders"])
 
             case "gemini_chat":
-                let chat = args["chat"] as! String
-                let message = args["message"] as! String
+                guard let chat = args["chat"] as? String, let message = args["message"] as? String else {
+                    return (true, ["ok": false, "error": "invalid_params", "message": "chat and message must be strings"])
+                }
                 let files = args["files"] as? [String]
                 let createIfMissing = (args["create_if_missing"] as? Bool) ?? true
                 let shouldWait = (args["wait"] as? Bool) ?? true
@@ -597,8 +547,9 @@ final class McpStdioServer: @unchecked Sendable {
                 return (true, ["ok": false, "error": resp.error ?? "chat_failed", "message": resp.message ?? "Failed to send chat message"])
 
             case "gemini_task":
-                let chat = args["chat"] as! String
-                let prompt = args["prompt"] as! String
+                guard let chat = args["chat"] as? String, let prompt = args["prompt"] as? String else {
+                    return (true, ["ok": false, "error": "invalid_params", "message": "chat and prompt must be strings"])
+                }
                 let workspace = args["workspace"] as? String
                 let files = args["files"] as? [String]
                 let createIfMissing = (args["create_if_missing"] as? Bool) ?? true
@@ -627,7 +578,9 @@ final class McpStdioServer: @unchecked Sendable {
                 return (true, ["ok": false, "error": resp.error ?? "run_failed", "message": resp.message ?? "Failed to submit task"])
 
             case "gemini_wait":
-                let taskId = args["task_id"] as! String
+                guard let taskId = args["task_id"] as? String else {
+                    return (true, ["ok": false, "error": "invalid_params", "message": "task_id must be a string"])
+                }
                 let waitSec = (args["wait_seconds"] as? NSNumber)?.doubleValue
                 let req = waitSec != nil
                     ? IPCRequest(op: "wait_task", taskId: taskId, waitSeconds: waitSec)
@@ -751,22 +704,11 @@ final class McpStdioServer: @unchecked Sendable {
     }
 
     private func validRequestID(_ value: Any?) -> Bool {
-        guard let value else { return false }
-        if value is String { return true }
-        if let num = value as? NSNumber {
-            if CFGetTypeID(num) == CFBooleanGetTypeID() { return false }
-            let d = num.doubleValue
-            return d.isFinite && floor(d) == d
-        }
-        return false
+        JsonRpcStdioTransport.validRequestID(value)
     }
 
     private func requestIDKey(_ value: Any?) -> String? {
-        if let s = value as? String { return "s:\(s)" }
-        if let num = value as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() {
-            return "i:\(num.int64Value)"
-        }
-        return nil
+        JsonRpcStdioTransport.requestIDKey(value)
     }
 
     private func encodeToDict<T: Encodable>(_ value: T) -> [String: Any] {
@@ -793,40 +735,18 @@ final class McpStdioServer: @unchecked Sendable {
         } else {
             jsonText = "{}"
         }
-        return [
-            "content": [["type": "text", "text": jsonText]],
-            "isError": isError,
-        ]
+        return JsonRpcStdioTransport.toolTextResult(jsonText, isError: isError)
     }
 
     private func makeResult(id: Any, result: [String: Any]) -> [String: Any] {
-        ["jsonrpc": "2.0", "id": id, "result": result]
+        JsonRpcStdioTransport.makeResult(id: id, result: result)
     }
 
     private func makeError(id: Any?, code: Int, message: String) -> [String: Any] {
-        [
-            "jsonrpc": "2.0",
-            "id": id ?? NSNull(),
-            "error": ["code": code, "message": message],
-        ]
+        JsonRpcStdioTransport.makeError(id: id, code: code, message: message)
     }
 
     private func sendFrame(_ obj: [String: Any]) {
-        guard var data = try? JSONSerialization.data(withJSONObject: obj, options: []) else { return }
-        data.append(0x0A)
-        writeLock.lock()
-        defer { writeLock.unlock() }
-        data.withUnsafeBytes { raw in
-            var sent = 0
-            while sent < raw.count {
-                let n = Darwin.write(outFD, raw.baseAddress!.advanced(by: sent), raw.count - sent)
-                if n < 0 {
-                    if errno == EINTR { continue }
-                    break
-                }
-                if n == 0 { break }
-                sent += n
-            }
-        }
+        transport.sendFrame(obj, sortedKeys: false)
     }
 }

@@ -7,8 +7,10 @@ APP_BUNDLE="$BUILD_DIR/AgyGeminiDaemon.app"
 CODESIGN_ID="${CODESIGN_IDENTITY:--}"
 
 cd "$REPO_DIR"
-swift build -c release --product AgyGeminiDaemon
-swift build -c release --product agy-gemini
+swift build -c release
+
+APP_VERSION="$(sed -n 's/.*public static let version = "\([^"]*\)".*/\1/p' "$REPO_DIR/Sources/AgyGeminiCore/Models.swift" | head -n 1)"
+APP_VERSION="${APP_VERSION:-1.0.0}"
 
 BIN_DIR="$(swift build -c release --show-bin-path)"
 rm -rf "$APP_BUNDLE"
@@ -18,7 +20,7 @@ cp "$BIN_DIR/AgyGeminiDaemon" "$APP_BUNDLE/Contents/MacOS/AgyGeminiDaemon"
 cp "$BIN_DIR/agy-gemini" "$BUILD_DIR/agy-gemini"
 chmod 755 "$APP_BUNDLE/Contents/MacOS/AgyGeminiDaemon" "$BUILD_DIR/agy-gemini"
 
-cat > "$APP_BUNDLE/Contents/Info.plist" <<'EOF'
+cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -36,7 +38,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'EOF'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.0.0</string>
+  <string>${APP_VERSION}</string>
   <key>CFBundleVersion</key>
   <string>1</string>
   <key>LSMinimumSystemVersion</key>

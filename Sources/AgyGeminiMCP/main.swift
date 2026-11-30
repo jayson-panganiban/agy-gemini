@@ -40,9 +40,28 @@ private func runProcess(_ executable: String, args: [String]) -> (Int32, String,
     proc.standardError = errPipe
     do {
         try proc.run()
+        // Drain stdout and stderr concurrently before waitUntilExit() to avoid
+        // pipe-buffer deadlocks when child output exceeds ~64 KB.
+        final class DataBox: @unchecked Sendable {
+            var data = Data()
+        }
+        let group = DispatchGroup()
+        let outBox = DataBox()
+        let errBox = DataBox()
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            outBox.data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            errBox.data = errPipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
         proc.waitUntilExit()
-        let out = String(decoding: outPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        let err = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        group.wait()
+        let out = String(decoding: outBox.data, as: UTF8.self)
+        let err = String(decoding: errBox.data, as: UTF8.self)
         return (proc.terminationStatus, out, err)
     } catch {
         return (-1, "", "\(error)")
@@ -186,20 +205,32 @@ if rawArgs.count >= 2, rawArgs[0] == "--root" {
     rawArgs.removeFirst(2)
 }
 
+private func printUsage(to stream: UnsafeMutablePointer<FILE>) {
+    fputs("Usage: agy-gemini [--root <dir>] <mcp|context-mcp|doctor|chats|folders|chat|run|task|dump-ax|service|--version|--help>\n", stream)
+}
+
 guard let cmd = rawArgs.first else {
-    fputs("Usage: agy-gemini [--root <dir>] <mcp|context-mcp|doctor|chats|folders|chat|run|task|dump-ax|service>\n", stderr)
+    printUsage(to: stderr)
     exit(2)
 }
 let rest = Array(rawArgs.dropFirst())
 let socketURL = AppConstants.defaultSocketURL(stateDir: stateDir)
 
 switch cmd {
+case "--help", "-h", "help":
+    printUsage(to: stdout)
+    exit(0)
+
+case "--version", "-v", "version":
+    print("\(AppConstants.serverName) \(AppConstants.version)")
+    exit(0)
+
 case "mcp":
     // Protect stdout JSON-RPC framing: duplicate stdout for framed writes, redirect fd 1 -> stderr.
     let realOutFD = dup(STDOUT_FILENO)
     guard realOutFD >= 0 else { exit(2) }
     dup2(STDERR_FILENO, STDOUT_FILENO)
-    let server = McpStdioServer(socketURL: socketURL, stateDir: stateDir, inFD: STDIN_FILENO, outFD: realOutFD)
+    let server = McpStdioServer(socketURL: socketURL, inFD: STDIN_FILENO, outFD: realOutFD)
     let rc = server.serve()
     Darwin.close(realOutFD)
     exit(rc)
@@ -226,7 +257,7 @@ case "doctor":
         if !st.axTrusted {
             stage = "accessibility"
             ready = false
-            next = "Enable Accessibility in System Settings -> Privacy & Security -> Accessibility for: \(daemonBin.path)"
+            next = "Enable Device Control and Data Access (macOS 27+) or Accessibility (macOS 13-26) in System Settings -> Privacy & Security for: \(daemonBin.path)"
         } else if st.screenLocked {
             stage = "screen"
             ready = false

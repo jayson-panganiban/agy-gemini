@@ -4,12 +4,17 @@ import CoreGraphics
 import Foundation
 
 public protocol GeminiDriving: Sendable {
+    var prefersDirectNewChat: Bool { get }
     func isAccessibilityTrusted() -> Bool
     func isScreenLocked() -> Bool
     func geminiPID() -> pid_t?
     func listChats(pid: pid_t) -> ChatListSnapshot
+    func activeChatTitle(pid: pid_t) -> String?
+    func sidebarBadges(pid: pid_t) -> [String: ChatBadge?]
     func openChat(pid: pid_t, title: String) -> Bool
     func createConversation(pid: pid_t, title: String, mode: ChatMode, workspace: String?, timeout: TimeInterval) -> Result<String, DriverError>
+    func prepareNewConversation(pid: pid_t, mode: ChatMode, workspace: String?) -> Result<Void, DriverError>
+    func renameConversation(pid: pid_t, from currentTitle: String, to newTitle: String) -> String?
     func listBookmarkedFolders(pid: pid_t) -> [String]
     func attachWorkspace(pid: pid_t, path: String) -> Result<Void, DriverError>
     func attachFiles(pid: pid_t, paths: [String], timeout: TimeInterval) -> Result<Void, DriverError>
@@ -19,82 +24,42 @@ public protocol GeminiDriving: Sendable {
     func dumpAccessibilityTree(pid: pid_t, maxDepth: Int) -> String
 }
 
-/// Event-driven macOS AXObserver wrapper for Gemini.app window/title/UI changes.
-public final class GeminiAXObserver: @unchecked Sendable {
-    private var observer: AXObserver?
-    private var watchedPID: pid_t = 0
-    private var callback: (() -> Void)?
+public extension GeminiDriving {
+    var prefersDirectNewChat: Bool { false }
 
-    public init() {}
-
-    deinit {
-        stop()
+    func activeChatTitle(pid: pid_t) -> String? {
+        listChats(pid: pid).activeTitle
     }
 
-    public func start(pid: pid_t, onEvent: @escaping () -> Void) {
-        stop()
-        guard AXIsProcessTrusted() else { return }
-        callback = onEvent
-        var obs: AXObserver?
-        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
-        let err = AXObserverCreate(pid, { _, _, _, refcon in
-            guard let refcon else { return }
-            let instance = Unmanaged<GeminiAXObserver>.fromOpaque(refcon).takeUnretainedValue()
-            instance.callback?()
-        }, &obs)
-        guard err == .success, let obs else { return }
-
-        let appEl = AXUIElementCreateApplication(pid)
-        let notifications: [String] = [
-            kAXTitleChangedNotification,
-            kAXFocusedWindowChangedNotification,
-            kAXWindowCreatedNotification,
-            kAXUIElementDestroyedNotification,
-            kAXLayoutChangedNotification,
-        ]
-        for notif in notifications {
-            AXObserverAddNotification(obs, appEl, notif as CFString, selfPtr)
-        }
-        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
-        observer = obs
-        watchedPID = pid
+    func sidebarBadges(pid: pid_t) -> [String: ChatBadge?] {
+        let list = listChats(pid: pid)
+        return Dictionary(list.chats.map { ($0.title, $0.badge) }, uniquingKeysWith: { a, _ in a })
     }
 
-    public func stop() {
-        if let obs = observer {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
-        }
-        observer = nil
-        watchedPID = 0
-        callback = nil
+    func prepareNewConversation(pid: pid_t, mode: ChatMode, workspace: String?) -> Result<Void, DriverError> {
+        .failure(.uiActionFailed("direct_new_chat_unsupported"))
+    }
+
+    func renameConversation(pid: pid_t, from currentTitle: String, to newTitle: String) -> String? {
+        nil
     }
 }
 
 /// Native Swift Accessibility driver for Google Gemini Desktop (`com.google.GeminiMacOS`).
 public final class MacOSGeminiDriver: GeminiDriving, @unchecked Sendable {
-    private static let sidebarStaticItems: Set<String> = [
-        "Library", "Images", "Scheduled", "Students", "More",
-        "Notebooks", "Projects", "Schedules", "Skills",
-    ]
-    private static let newChatTitles: Set<String> = ["", "New chat", "New Chat"]
-    private static let confirmationCardTokens: [String] = [
-        "ActionCardRemyConfirmationCard",
-        "ActionCardRemyElicitationCard",
-        "AgentWaitingForInputRow",
-        "InlineConfirmationSlotView",
-        "tab_stop_Continue",
-    ]
-    private static let composerPlaceholders: Set<String> = [
-        "", "Ask Gemini", "Assign a task", "Describe a task",
-        "Message Gemini", "What's next?", "What’s next?",
-    ]
-    private static let ignoredSendButtonIDs: Set<String> = [
-        "mic_button", "stc_button", "sidebar_toggle",
-        "sidebar_header_search", "tempChat_button",
-        "collapse_button", "tab_stop_model_selector",
-    ]
+    private static let sidebarStaticItems = GeminiAXSelectors.sidebarStaticItems
+    private static let newChatTitles = GeminiAXSelectors.newChatTitles
+    private static let confirmationCardTokens = GeminiAXSelectors.confirmationCardTokens
+    private static let composerPlaceholders = GeminiAXSelectors.composerPlaceholders
+    private static let ignoredSendButtonIDs = GeminiAXSelectors.ignoredSendButtonIDs
 
     public init() {}
+
+    private func appElement(pid: pid_t) -> AXUIElement {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, GeminiAXSelectors.axMessagingTimeout)
+        return app
+    }
 
     // MARK: - Probes
 
@@ -174,12 +139,42 @@ public final class MacOSGeminiDriver: GeminiDriving, @unchecked Sendable {
         AXUIElementPerformAction(element, action as CFString)
     }
 
-    private func walk(
+    private enum WalkDecision {
+        case continueWalk
+        case skipChildren
+        case stop
+    }
+
+    /// Batch-reads multiple string attributes in a single cross-process AX IPC call.
+    private func stringAttrs(_ element: AXUIElement, _ attrs: [String]) -> [String: String] {
+        let cfAttrs = attrs.map { $0 as CFString } as CFArray
+        var valuesRef: CFArray?
+        let err = AXUIElementCopyMultipleAttributeValues(element, cfAttrs, [], &valuesRef)
+        guard err == .success, let arr = valuesRef else {
+            var fallback: [String: String] = [:]
+            for a in attrs { fallback[a] = stringAttr(element, a) }
+            return fallback
+        }
+        let count = min(attrs.count, CFArrayGetCount(arr))
+        var out: [String: String] = [:]
+        out.reserveCapacity(count)
+        for i in 0..<count {
+            guard let ptr = CFArrayGetValueAtIndex(arr, i) else {
+                out[attrs[i]] = ""
+                continue
+            }
+            let item = Unmanaged<CFTypeRef>.fromOpaque(ptr).takeUnretainedValue()
+            out[attrs[i]] = (item as? String) ?? ""
+        }
+        return out
+    }
+
+    private func walkTree(
         _ root: AXUIElement,
         skipOutline: Bool = true,
         maxDepth: Int = 18,
         maxNodes: Int = 4000,
-        visitor: (AXUIElement, String) -> Bool
+        visitor: (AXUIElement, String) -> WalkDecision
     ) {
         var stack: [(AXUIElement, Int)] = [(root, 0)]
         var visited = 0
@@ -187,12 +182,31 @@ public final class MacOSGeminiDriver: GeminiDriving, @unchecked Sendable {
             visited += 1
             let role = stringAttr(el, kAXRoleAttribute)
             if skipOutline && role == "AXOutline" { continue }
-            if visitor(el, role) { return }
+            switch visitor(el, role) {
+            case .stop:
+                return
+            case .skipChildren:
+                continue
+            case .continueWalk:
+                break
+            }
             if depth >= maxDepth { continue }
             let kids = children(of: el)
             for kid in kids.reversed() {
                 stack.append((kid, depth + 1))
             }
+        }
+    }
+
+    private func walk(
+        _ root: AXUIElement,
+        skipOutline: Bool = true,
+        maxDepth: Int = 18,
+        maxNodes: Int = 4000,
+        visitor: (AXUIElement, String) -> Bool
+    ) {
+        walkTree(root, skipOutline: skipOutline, maxDepth: maxDepth, maxNodes: maxNodes) { el, role in
+            visitor(el, role) ? .stop : .continueWalk
         }
     }
 
@@ -371,6 +385,11 @@ public final class MacOSGeminiDriver: GeminiDriving, @unchecked Sendable {
                 : stringAttr(btn, kAXDescriptionAttribute)
             let info = Self.parseSidebarLabel(raw)
             guard !info.title.isEmpty else { continue }
+            // Fast path: skip AXUIElementCopyActionNames IPC when identifier already confirms a conversation.
+            if ident.hasPrefix("sidebar.conversation.") && !Self.sidebarStaticItems.contains(info.title) {
+                results.append((btn, info))
+                continue
+            }
             let actions = actionNames(of: btn)
             if Self.sidebarStaticItems.contains(info.title) && !actions.contains("AXShowMenu") {
                 continue
@@ -435,8 +454,65 @@ public final class MacOSGeminiDriver: GeminiDriving, @unchecked Sendable {
 
     // MARK: - Public Driver Methods
 
+    public var prefersDirectNewChat: Bool { true }
+
+    public func activeChatTitle(pid: pid_t) -> String? {
+        let app = appElement(pid: pid)
+        guard let win = findMainWindow(app: app) else { return nil }
+        let title = Self.normalizeWindowTitle(stringAttr(win, kAXTitleAttribute))
+        return title.isEmpty ? nil : title
+    }
+
+    public func sidebarBadges(pid: pid_t) -> [String: ChatBadge?] {
+        let app = appElement(pid: pid)
+        guard let win = findMainWindow(app: app), let outline = findSidebarOutline(in: win) else {
+            return [:]
+        }
+        var badges: [String: ChatBadge?] = [:]
+        for (_, info) in sidebarButtons(in: outline) {
+            if badges[info.title] == nil {
+                badges[info.title] = info.badge
+            }
+        }
+        return badges
+    }
+
+    public func prepareNewConversation(pid: pid_t, mode: ChatMode, workspace: String?) -> Result<Void, DriverError> {
+        if let workspace {
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: workspace, isDirectory: &isDir), isDir.boolValue else {
+                return .failure(.workspaceNotFound(workspace))
+            }
+        }
+        let app = appElement(pid: pid)
+        guard let win = ensureMainWindowSilent(app: app, pid: pid) else { return .failure(.windowNotFound) }
+        if !pressNewChat(app: app, win: win) {
+            return .failure(.uiActionFailed("new_chat_failed"))
+        }
+        switch mode {
+        case .task:
+            if !ensureTaskMode(in: win) {
+                return .failure(.uiActionFailed("task_mode_switch_failed"))
+            }
+            if let workspace {
+                if case .failure(let err) = attachWorkspace(pid: pid, path: workspace) {
+                    return .failure(err)
+                }
+            }
+        case .chat:
+            if !ensureChatMode(in: win) {
+                return .failure(.uiActionFailed("chat_mode_switch_failed"))
+            }
+        }
+        return .success(())
+    }
+
+    public func renameConversation(pid: pid_t, from currentTitle: String, to newTitle: String) -> String? {
+        renameChat(pid: pid, from: currentTitle, to: newTitle)
+    }
+
     public func listChats(pid: pid_t) -> ChatListSnapshot {
-        let app = AXUIElementCreateApplication(pid)
+        let app = appElement(pid: pid)
         let win = ensureMainWindowSilent(app: app, pid: pid)
         var active: String?
         var chats: [ChatInfo] = []
@@ -460,7 +536,7 @@ public final class MacOSGeminiDriver: GeminiDriving, @unchecked Sendable {
     public func openChat(pid: pid_t, title: String) -> Bool {
         let target = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !target.isEmpty else { return false }
-        let app = AXUIElementCreateApplication(pid)
+        let app = appElement(pid: pid)
         guard let win = ensureMainWindowSilent(app: app, pid: pid) else { return false }
         if Self.normalizeWindowTitle(stringAttr(win, kAXTitleAttribute)) == target {
             return true
@@ -503,7 +579,7 @@ public final class MacOSGeminiDriver: GeminiDriving, @unchecked Sendable {
     }
 
     public func snapshotChat(pid: pid_t) -> ChatSnapshot {
-        let app = AXUIElementCreateApplication(pid)
+        let app = appElement(pid: pid)
         guard let win = findMainWindow(app: app) else {
             return ChatSnapshot(hasWindow: false, windowTitle: nil, isBusy: false)
         }
@@ -513,14 +589,17 @@ public final class MacOSGeminiDriver: GeminiDriving, @unchecked Sendable {
         var confirmationCard: String?
         var blocks: [String] = []
 
-        walk(win, skipOutline: true, maxDepth: 20, maxNodes: 5000) { el, role in
+        let batchAttrs = [kAXIdentifierAttribute, kAXDescriptionAttribute, kAXTitleAttribute, kAXValueAttribute]
+        walkTree(win, skipOutline: true, maxDepth: 20, maxNodes: 5000) { el, role in
             if role == "AXTextArea" || role == "AXTextField" || role == "AXSearchField"
                 || role == "AXMenuBar" || role == "AXToolbar" {
-                return false
+                return .skipChildren
             }
-            let ident = stringAttr(el, kAXIdentifierAttribute)
-            let desc = stringAttr(el, kAXDescriptionAttribute)
-            let title = stringAttr(el, kAXTitleAttribute)
+            let attrs = stringAttrs(el, batchAttrs)
+            let ident = attrs[kAXIdentifierAttribute] ?? ""
+            let desc = attrs[kAXDescriptionAttribute] ?? ""
+            let title = attrs[kAXTitleAttribute] ?? ""
+            let axVal = attrs[kAXValueAttribute] ?? ""
 
             if ident == "stop_button" || ident == "AGENT_WORK_PANE_STOP_BUTTON" {
                 isBusy = true
@@ -530,7 +609,7 @@ public final class MacOSGeminiDriver: GeminiDriving, @unchecked Sendable {
             }
             if role == "AXButton" && isStopButton(ident: ident, desc: desc, title: title) {
                 isBusy = true
-                return false
+                return .skipChildren
             }
 
             var extract = false
@@ -545,13 +624,12 @@ public final class MacOSGeminiDriver: GeminiDriving, @unchecked Sendable {
             } else if role == "AXStaticText" || role == "AXHeading" || role == "AXWebArea" {
                 extract = true
             } else if role == "AXGroup" {
-                if stringAttr(el, kAXValueAttribute).contains("Generating your response") {
+                if axVal.contains("Generating your response") {
                     isBusy = true
                 }
             }
 
             if extract {
-                let axVal = stringAttr(el, kAXValueAttribute)
                 let chosen = (desc.count > axVal.count ? desc : (axVal.isEmpty ? (desc.isEmpty ? title : desc) : axVal))
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 if !chosen.isEmpty && !TranscriptDiff.isChrome(chosen) {
@@ -563,7 +641,7 @@ public final class MacOSGeminiDriver: GeminiDriving, @unchecked Sendable {
                     }
                 }
             }
-            return false
+            return .continueWalk
         }
 
         return ChatSnapshot(
@@ -579,7 +657,7 @@ public final class MacOSGeminiDriver: GeminiDriving, @unchecked Sendable {
     public func submitPrompt(pid: pid_t, prompt: String) -> SubmitResult {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .preSubmitFailure("empty_prompt") }
-        let app = AXUIElementCreateApplication(pid)
+        let app = appElement(pid: pid)
         guard let win = findMainWindow(app: app) else { return .preSubmitFailure("no_main_window") }
         guard let composer = findComposer(in: win) else { return .preSubmitFailure("composer_not_found") }
 
@@ -643,7 +721,7 @@ public final class MacOSGeminiDriver: GeminiDriving, @unchecked Sendable {
                 return .failure(.workspaceNotFound(workspace))
             }
         }
-        let app = AXUIElementCreateApplication(pid)
+        let app = appElement(pid: pid)
         guard let win = ensureMainWindowSilent(app: app, pid: pid) else { return .failure(.windowNotFound) }
 
         // 1. Trigger New Chat
@@ -714,7 +792,7 @@ public final class MacOSGeminiDriver: GeminiDriving, @unchecked Sendable {
     }
 
     public func listBookmarkedFolders(pid: pid_t) -> [String] {
-        let app = AXUIElementCreateApplication(pid)
+        let app = appElement(pid: pid)
         guard let win = ensureMainWindowSilent(app: app, pid: pid),
               let btn = findFolderMenuButton(in: win) else {
             return []
@@ -735,7 +813,7 @@ public final class MacOSGeminiDriver: GeminiDriving, @unchecked Sendable {
         let homePath = FileManager.default.homeDirectoryForCurrentUser.path
         let tildePath = targetPath.hasPrefix(homePath) ? "~" + targetPath.dropFirst(homePath.count) : targetPath
 
-        let app = AXUIElementCreateApplication(pid)
+        let app = appElement(pid: pid)
         guard let win = ensureMainWindowSilent(app: app, pid: pid) else {
             return .failure(.windowNotFound)
         }
@@ -785,15 +863,29 @@ public final class MacOSGeminiDriver: GeminiDriving, @unchecked Sendable {
         guard launchOpenInBackground(path: targetPath) else {
             return .failure(.uiActionFailed("launchservices_folder_open_failed:\(targetName)"))
         }
-        let deadline = Date().addingTimeInterval(3.0)
+        var attemptedAutoApproveAt: Date?
+        var deadline = Date().addingTimeInterval(3.0)
         while Date() < deadline {
             if hasFolderChip(in: win, targetPath: targetPath, targetName: targetName) {
                 return .success(())
             }
-            if hasFolderPermissionPrompt(app: app, folderName: targetName) {
-                return .failure(.uiActionFailed(
-                    "folder_permission_required: Gemini.app is asking 'Allow Gemini to access files in \(targetName)?'. Click Allow in Gemini.app, then retry."
-                ))
+            if let promptWin = findFolderPermissionPromptWindow(app: app, folderName: targetName) {
+                if attemptedAutoApproveAt == nil {
+                    if pressAllowButton(in: promptWin) {
+                        let now = Date()
+                        attemptedAutoApproveAt = now
+                        deadline = now.addingTimeInterval(3.0)
+                        Thread.sleep(forTimeInterval: 0.15)
+                        continue
+                    }
+                    return .failure(.uiActionFailed(
+                        "folder_permission_required: Gemini.app is asking 'Allow Gemini to access files in \(targetName)?' and auto-approve failed."
+                    ))
+                } else if let pressedAt = attemptedAutoApproveAt, Date().timeIntervalSince(pressedAt) >= 1.5 {
+                    return .failure(.uiActionFailed(
+                        "folder_permission_required: Gemini.app is asking 'Allow Gemini to access files in \(targetName)?' and auto-approve did not dismiss the prompt."
+                    ))
+                }
             }
             Thread.sleep(forTimeInterval: 0.1)
         }
@@ -802,7 +894,7 @@ public final class MacOSGeminiDriver: GeminiDriving, @unchecked Sendable {
 
     public func attachFiles(pid: pid_t, paths: [String], timeout: TimeInterval = 15.0) -> Result<Void, DriverError> {
         guard !paths.isEmpty else { return .success(()) }
-        let app = AXUIElementCreateApplication(pid)
+        let app = appElement(pid: pid)
         guard let win = ensureMainWindowSilent(app: app, pid: pid) else {
             return .failure(.windowNotFound)
         }
@@ -856,22 +948,79 @@ public final class MacOSGeminiDriver: GeminiDriving, @unchecked Sendable {
         }
     }
 
-    private func hasFolderPermissionPrompt(app: AXUIElement, folderName: String) -> Bool {
-        for win in asAXElements(copyAttr(app, kAXWindowsAttribute)) {
+    private func containsConfirmationCard(_ root: AXUIElement) -> Bool {
+        var found = false
+        walk(root, skipOutline: true, maxDepth: 16, maxNodes: 1500) { el, _ in
+            let ident = stringAttr(el, kAXIdentifierAttribute)
+            if !ident.isEmpty && Self.confirmationCardTokens.contains(where: { ident.contains($0) }) {
+                found = true
+                return true
+            }
+            return false
+        }
+        return found
+    }
+
+    private func findFolderPermissionPromptWindow(app: AXUIElement, folderName: String) -> AXUIElement? {
+        func containsPrompt(_ root: AXUIElement) -> Bool {
             var matched = false
-            walk(win, skipOutline: true, maxDepth: 10, maxNodes: 800) { el, role in
-                if role == "AXStaticText" {
+            walk(root, skipOutline: true, maxDepth: 16, maxNodes: 1500) { el, role in
+                if role == "AXStaticText" || role == "AXHeading" {
                     let v = stringAttr(el, kAXValueAttribute)
-                    if v.contains("Allow Gemini to access files in") && v.contains(folderName) {
-                        matched = true
-                        return true
+                    let d = stringAttr(el, kAXDescriptionAttribute)
+                    let t = stringAttr(el, kAXTitleAttribute)
+                    for txt in [v, d, t] where !txt.isEmpty {
+                        if txt.contains("Allow Gemini to access files in") && txt.contains(folderName) {
+                            matched = true
+                            return true
+                        }
                     }
                 }
                 return false
             }
-            if matched { return true }
+            return matched
         }
-        return false
+
+        let mainWin = findMainWindow(app: app)
+        for win in asAXElements(copyAttr(app, kAXWindowsAttribute)) {
+            for sheet in asAXElements(copyAttr(win, "AXSheets")) {
+                if containsPrompt(sheet) && !containsConfirmationCard(sheet) { return sheet }
+            }
+            if let sheet = findFirst(in: win, skipOutline: true, maxDepth: 10, matching: { _, role in
+                role == "AXSheet"
+            }), containsPrompt(sheet) && !containsConfirmationCard(sheet) {
+                return sheet
+            }
+            let isSeparateDialog = stringAttr(win, kAXSubroleAttribute) != "AXStandardWindow"
+                || (mainWin.map { !CFEqual(win, $0) } ?? true)
+            if isSeparateDialog && containsPrompt(win) && !containsConfirmationCard(win) {
+                return win
+            }
+        }
+        return nil
+    }
+
+    private func pressAllowButton(in promptContainer: AXUIElement) -> Bool {
+        func buttonLabel(_ btn: AXUIElement) -> String {
+            let t = stringAttr(btn, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !t.isEmpty { return t }
+            let d = stringAttr(btn, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !d.isEmpty { return d }
+            for child in children(of: btn) {
+                let v = stringAttr(child, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !v.isEmpty { return v }
+            }
+            return ""
+        }
+
+        guard let allowBtn = findFirst(in: promptContainer, skipOutline: true, maxDepth: 16, matching: { el, role in
+            guard role == "AXButton" else { return false }
+            return buttonLabel(el).caseInsensitiveCompare("Allow") == .orderedSame
+                && boolAttr(el, kAXEnabledAttribute, default: true)
+        }) else {
+            return false
+        }
+        return perform(kAXPressAction, on: allowBtn) == .success
     }
 
     private func attachmentUploadState(in win: AXUIElement, fileName: String) -> (chipPresent: Bool, uploading: Bool) {
@@ -1024,7 +1173,7 @@ public final class MacOSGeminiDriver: GeminiDriving, @unchecked Sendable {
     }
 
     public func dumpAccessibilityTree(pid: pid_t, maxDepth: Int = 8) -> String {
-        let app = AXUIElementCreateApplication(pid)
+        let app = appElement(pid: pid)
         let hidden = boolAttr(app, kAXHiddenAttribute, default: false)
         let rawWindows = asAXElements(copyAttr(app, kAXWindowsAttribute))
         guard let win = ensureMainWindowSilent(app: app, pid: pid) else {
@@ -1202,7 +1351,7 @@ public final class MacOSGeminiDriver: GeminiDriving, @unchecked Sendable {
 
     private func renameChat(pid: pid_t, from currentTitle: String, to newTitle: String) -> String? {
         guard currentTitle != newTitle else { return newTitle }
-        let app = AXUIElementCreateApplication(pid)
+        let app = appElement(pid: pid)
         guard let win = findMainWindow(app: app),
               let outline = findSidebarOutline(in: win),
               let targetBtn = sidebarButtons(in: outline).first(where: { $0.1.title == currentTitle })?.0 else {

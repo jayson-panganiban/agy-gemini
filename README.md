@@ -70,7 +70,6 @@ Reload or restart Antigravity (or reconnect MCP servers) after editing `mcp_conf
 ### Runtime Flows
 
 - **Async Task & confirmations (`needs_attention`):** `gemini_task` returns a `taskId` immediately (unless `wait: true`), then `gemini_wait(task_id, wait_seconds)` blocks with live progress until `completed` or `needs_attention`. When `Gemini.app` displays a confirmation card, the daemon pauses in `needs_attention` and sends a macOS notification (clicking it focuses that chat)—approve in `Gemini.app`, then call `gemini_wait` again to capture the reply.
-- **First-time workspace folder access (`folder_permission_required`):** If `workspace` is not yet authorized in `Gemini.app`'s Folders menu, `Gemini.app` prompts _"Allow Gemini to access files in `<folder>`?"_ and the task fails with `folder_permission_required`. Click **Allow** in `Gemini.app` and retry.
 
 ## Examples
 
@@ -100,7 +99,7 @@ Add `/path/to/agy-gemini/scripts/context-mcp.sh` as a custom local MCP server in
 ## Security & Trust Model
 
 - **Local-only IPC:** State directories use `0o700` permissions; the Unix domain socket (`daemon.sock`), persisted task records, and LaunchAgent plist use `0o600` permissions (same-UID local access only).
-- **Local file & folder attachment:** Any MCP client calling `gemini_chat` or `gemini_task` with `files` or `workspace` can attach local files or folders readable by your macOS user to `Gemini.app`. First-time workspace folders require clicking **Allow** in `Gemini.app`, and `agy-gemini` never auto-approves confirmation cards.
+- **Local file & folder attachment:** Any MCP client calling `gemini_chat` or `gemini_task` with `files` or `workspace` can attach local files or folders readable by your macOS user to `Gemini.app` (including automatically approving `Gemini.app`'s folder access prompt). `agy-gemini` never auto-approves in-task confirmation cards.
 - **UI automation caveats:** Accessibility automation pauses while the macOS screen is locked and may race if you actively click or type in `Gemini.app` at the same time.
 
 ## Development & Troubleshooting

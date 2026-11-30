@@ -10,5 +10,9 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - name: Build and run tests
-        run: swift build && swift run agy-gemini-tests
+      - name: Build with strict concurrency checks
+        run: swift build -Xswiftc -strict-concurrency=complete
+      - name: Run offline unit and MCP tests
+        run: swift run agy-gemini-tests
+      - name: Build release app bundle
+        run: ./scripts/build-app.sh

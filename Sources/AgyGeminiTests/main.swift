@@ -4,27 +4,53 @@ import Foundation
 
 // MARK: - Minimal Test Harness (zero Xcode/XCTest dependency)
 
-private var passed = 0
-private var failed = 0
+private final class TestHarnessState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _passed = 0
+    private var _failed = 0
+    private var _skipped = 0
+
+    var failed: Int { lock.withLock { _failed } }
+    func recordPass() { lock.withLock { _passed += 1 } }
+    func recordFail() { lock.withLock { _failed += 1 } }
+    func recordSkip() { lock.withLock { _skipped += 1 } }
+    func counts() -> (passed: Int, failed: Int, skipped: Int) {
+        lock.withLock { (_passed, _failed, _skipped) }
+    }
+}
+
+private let harness = TestHarnessState()
+
+private let testFilter: String? = {
+    let args = CommandLine.arguments
+    if let idx = args.firstIndex(of: "--filter"), idx + 1 < args.count {
+        return args[idx + 1].lowercased()
+    }
+    return nil
+}()
 
 private func check(_ condition: @autoclosure () -> Bool, _ message: String, file: String = #fileID, line: Int = #line) {
     if !condition() {
         fputs("  FAIL [\(file):\(line)] \(message)\n", stderr)
-        failed += 1
+        harness.recordFail()
     }
 }
 
 private func runTest(_ name: String, _ body: () throws -> Void) {
-    let before = failed
+    if let filter = testFilter, !name.lowercased().contains(filter) {
+        harness.recordSkip()
+        return
+    }
+    let before = harness.failed
     do {
         try body()
     } catch {
         fputs("  FAIL [\(name)] threw error: \(error)\n", stderr)
-        failed += 1
+        harness.recordFail()
     }
-    if failed == before {
+    if harness.failed == before {
         print("  ok   \(name)")
-        passed += 1
+        harness.recordPass()
     } else {
         print("  FAIL \(name)")
     }
@@ -51,6 +77,43 @@ final class FakeGeminiDriver: GeminiDriving, @unchecked Sendable {
     var bookmarkedFolders: Set<String> = []
     var attachedFolders: [String] = []
     var attachedFiles: [[String]] = []
+    var directNewChatEnabled = false
+    var preparedNewChats: [(ChatMode, String?)] = []
+    var renamedChats: [(String, String)] = []
+    var openChatSwitches: [String] = []
+
+    var prefersDirectNewChat: Bool { lock.withLock { directNewChatEnabled } }
+
+    func prepareNewConversation(pid: pid_t, mode: ChatMode, workspace: String?) -> Result<Void, DriverError> {
+        lock.withLock {
+            preparedNewChats.append((mode, workspace))
+            if let err = nextCreateError {
+                nextCreateError = nil
+                return .failure(err)
+            }
+            activeTitle = "New chat"
+            snapshots["New chat"] = ChatSnapshot(hasWindow: true, windowTitle: "New chat", isBusy: false, blocks: [])
+            return .success(())
+        }
+    }
+
+    func renameConversation(pid: pid_t, from currentTitle: String, to newTitle: String) -> String? {
+        lock.withLock {
+            renamedChats.append((currentTitle, newTitle))
+            if let snap = snapshots.removeValue(forKey: currentTitle) {
+                var updated = snap
+                updated.windowTitle = newTitle
+                snapshots[newTitle] = updated
+            }
+            if let idx = chats.firstIndex(where: { $0.title == currentTitle }) {
+                chats[idx].title = newTitle
+            } else if !chats.contains(where: { $0.title == newTitle }) {
+                chats.append(ChatInfo(title: newTitle))
+            }
+            activeTitle = newTitle
+            return newTitle
+        }
+    }
 
     func isAccessibilityTrusted() -> Bool { lock.withLock { axTrusted } }
     func isScreenLocked() -> Bool { lock.withLock { screenLocked } }
@@ -65,6 +128,9 @@ final class FakeGeminiDriver: GeminiDriving, @unchecked Sendable {
     func openChat(pid: pid_t, title: String) -> Bool {
         lock.withLock {
             guard !openChatShouldFail, chats.contains(where: { $0.title == title }) else { return false }
+            if activeTitle != title {
+                openChatSwitches.append(title)
+            }
             activeTitle = title
             return true
         }
@@ -134,7 +200,7 @@ private func makeTempDir(_ prefix: String) -> URL {
     let dir = FileManager.default.temporaryDirectory
         .appendingPathComponent("\(prefix)_\(UUID().uuidString.prefix(8))", isDirectory: true)
     try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    return dir
+    return dir.standardizedFileURL.resolvingSymlinksInPath()
 }
 
 // MARK: - Unit & Integration Tests
@@ -1121,5 +1187,689 @@ runTest("Security hardening: SKILL.md symlink escape, symlinked oversized AGENTS
     check(rcLabel == 2 && errLabel.contains("invalid_label"), "Expected invalid label to exit 2, got rc=\(rcLabel) err=\(errLabel)")
 }
 
-print("\nSummary: \(passed) passed, \(failed) failed")
-exit(failed == 0 ? 0 : 1)
+runTest("TaskCoordinator isolates shared log events when multiple chats run concurrently") {
+    let dir = makeTempDir("ag_multi_log")
+    let logDir = dir.appendingPathComponent("logs", isDirectory: true)
+    try FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let driver = FakeGeminiDriver()
+    driver.chats = [ChatInfo(title: "Chat A"), ChatInfo(title: "Chat B")]
+    driver.snapshots["Chat A"] = ChatSnapshot(hasWindow: true, windowTitle: "Chat A", isBusy: false, blocks: ["Base A"])
+    driver.snapshots["Chat B"] = ChatSnapshot(hasWindow: true, windowTitle: "Chat B", isBusy: false, blocks: ["Base B"])
+
+    let tailer = DiagnosticLogTailer(logDirectory: logDir)
+    let coord = TaskCoordinator(
+        config: TaskCoordinator.Config(stateDir: dir, pollInterval: 0.05, backgroundPollInterval: 0.05, settleSeconds: 0.05),
+        driver: driver,
+        logTailer: tailer
+    )
+
+    let tA = try coord.submitTask(chatTitle: "Chat A", prompt: "Prompt A").get()
+    let tB = try coord.submitTask(chatTitle: "Chat B", prompt: "Prompt B").get()
+    coord.tickSync()
+    check(coord.getTask(tA.taskId)?.status == .running && coord.getTask(tB.taskId)?.status == .running, "Expected both chats running")
+
+    // Shared log emits turnDone while Chat B has partial text and no Copy button yet
+    let logFile = logDir.appendingPathComponent("diagnostic20261129-000001.log")
+    try "20261129 [AppFlow] agentModeTask: succeeded\n".write(to: logFile, atomically: true, encoding: .utf8)
+    driver.snapshots["Chat A"] = ChatSnapshot(hasWindow: true, windowTitle: "Chat A", isBusy: false, hasCopyButton: true, blocks: ["Base A", "Prompt A", "Done A"])
+    driver.snapshots["Chat B"] = ChatSnapshot(hasWindow: true, windowTitle: "Chat B", isBusy: false, hasCopyButton: false, blocks: ["Base B", "Prompt B", "Partial B"])
+
+    coord.tickSync()
+    Thread.sleep(forTimeInterval: 0.07)
+    coord.tickSync()
+
+    check(coord.getTask(tA.taskId)?.status == .completed, "Chat A should complete via hasCopyButton")
+    check(coord.getTask(tB.taskId)?.status == .running, "Chat B must not prematurely complete from Chat A's shared log event")
+
+    // Once Chat B finishes and shows Copy button, it settles and completes cleanly
+    driver.snapshots["Chat B"] = ChatSnapshot(hasWindow: true, windowTitle: "Chat B", isBusy: false, hasCopyButton: true, blocks: ["Base B", "Prompt B", "Final B"])
+    coord.tickSync()
+    Thread.sleep(forTimeInterval: 0.07)
+    coord.tickSync()
+    check(coord.getTask(tB.taskId)?.status == .completed && coord.getTask(tB.taskId)?.reply == "Final B", "Chat B should complete with Final B")
+}
+
+runTest("TaskCoordinator preserves baselineBlocks across daemon restart recovery") {
+    let dir = makeTempDir("ag_restart")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let driver = FakeGeminiDriver()
+    driver.snapshots["Review Chat"] = ChatSnapshot(hasWindow: true, windowTitle: "Review Chat", isBusy: false, blocks: ["Old Q", "Old A"])
+
+    let coord1 = TaskCoordinator(
+        config: TaskCoordinator.Config(stateDir: dir, pollInterval: 0.05, settleSeconds: 0.05),
+        driver: driver,
+        logTailer: DiagnosticLogTailer(logDirectory: dir)
+    )
+    let t = try coord1.submitTask(chatTitle: "Review Chat", prompt: "New Q").get()
+    coord1.tickSync()
+    check(coord1.getTask(t.taskId)?.status == .running, "Expected running before restart")
+    check(coord1.getTask(t.taskId)?.baselineBlocks == ["Old Q", "Old A"], "Expected baselineBlocks persisted on task")
+
+    // Simulate daemon restart with a fresh TaskCoordinator reading the same stateDir
+    let coord2 = TaskCoordinator(
+        config: TaskCoordinator.Config(stateDir: dir, pollInterval: 0.05, settleSeconds: 0.05),
+        driver: driver,
+        logTailer: DiagnosticLogTailer(logDirectory: dir)
+    )
+    driver.snapshots["Review Chat"] = ChatSnapshot(
+        hasWindow: true,
+        windowTitle: "Review Chat",
+        isBusy: false,
+        hasCopyButton: true,
+        blocks: ["Old Q", "Old A", "New Q", "Fresh answer only"]
+    )
+    coord2.tickSync()
+    Thread.sleep(forTimeInterval: 0.07)
+    coord2.tickSync()
+    let recovered = coord2.getTask(t.taskId)
+    check(recovered?.status == .completed, "Expected recovered task to complete")
+    check(recovered?.reply == "Fresh answer only", "Expected baseline stripped after restart, got: '\(recovered?.reply ?? "")'")
+}
+
+runTest("TranscriptDiff handles multi-byte UTF-8 clipping and multi-line prompt echoes") {
+    let multiLinePrompt = "Line 1\nLine 2"
+    let reply = TranscriptDiff.extractReply(
+        baselineBlocks: ["Intro"],
+        currentBlocks: ["Intro", "Line 1", "Line 2", "Clean output"],
+        sentPrompt: multiLinePrompt
+    )
+    check(reply == "Clean output", "Expected multi-line prompt stripped, got: '\(reply)'")
+
+    let emojis = String(repeating: "🚀", count: 120)
+    let clipped = TranscriptDiff.clipUTF8(emojis, maxBytes: 350)
+    check(clipped.contains("[Note: Reply clipped"), "Expected clipping notice")
+    check(!clipped.contains("\u{FFFD}"), "Must not split multi-byte UTF-8 character")
+}
+
+runTest("CLI --help and --version flags exit 0") {
+    let exeDir = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.deletingLastPathComponent()
+    let bin = exeDir.appendingPathComponent("agy-gemini")
+    for flag in ["--help", "--version"] {
+        let p = Process()
+        p.executableURL = bin
+        p.arguments = [flag]
+        let outP = Pipe()
+        p.standardOutput = outP
+        try p.run()
+        let out = String(decoding: outP.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        p.waitUntilExit()
+        check(p.terminationStatus == 0 && !out.isEmpty, "Expected \(flag) to exit 0 with output, got rc=\(p.terminationStatus)")
+    }
+}
+
+runTest("TaskCoordinator direct new-chat fast path skips dummy READY turn and renames post-turn") {
+    let dir = makeTempDir("ag_direct_new")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let driver = FakeGeminiDriver()
+    driver.directNewChatEnabled = true
+    let coord = TaskCoordinator(
+        config: TaskCoordinator.Config(stateDir: dir, pollInterval: 0.05, settleSeconds: 0.05, fastSettleSeconds: 0.05),
+        driver: driver,
+        logTailer: DiagnosticLogTailer(logDirectory: dir)
+    )
+
+    let t = try coord.submitTask(chatTitle: "Perf Audit", prompt: "Analyze bottlenecks", mode: .chat).get()
+    coord.tickSync()
+    check(coord.getTask(t.taskId)?.status == .running, "Expected running after direct submit")
+    check(driver.created.isEmpty, "Direct path must NOT call legacy createConversation")
+    check(driver.preparedNewChats.count == 1 && driver.preparedNewChats[0].0 == .chat, "Expected prepareNewConversation(.chat)")
+    check(driver.submitted.count == 1 && driver.submitted[0].1 == "Analyze bottlenecks", "Expected real prompt submitted directly")
+
+    // Gemini assigns an auto-title and finishes the turn
+    driver.activeTitle = "Auto Performance Summary"
+    driver.snapshots["Auto Performance Summary"] = ChatSnapshot(
+        hasWindow: true,
+        windowTitle: "Auto Performance Summary",
+        isBusy: false,
+        hasCopyButton: true,
+        blocks: ["Analyze bottlenecks", "Here are the bottlenecks."]
+    )
+    coord.tickSync()
+    Thread.sleep(forTimeInterval: 0.07)
+    coord.tickSync()
+
+    let done = coord.getTask(t.taskId)
+    check(done?.status == .completed, "Expected completed, got \(String(describing: done?.status))")
+    check(done?.reply == "Here are the bottlenecks.", "Unexpected reply: \(String(describing: done?.reply))")
+    check(done?.chatTitle == "Perf Audit", "Expected post-turn rename to 'Perf Audit', got '\(done?.chatTitle ?? "")'")
+    check(driver.renamedChats.count == 1 && driver.renamedChats[0] == ("Auto Performance Summary", "Perf Audit"), "Expected renameConversation called once")
+}
+
+runTest("TaskCoordinator uses fastSettleSeconds when diagnostic log confirms turnDone") {
+    let dir = makeTempDir("ag_fast_settle")
+    let logDir = dir.appendingPathComponent("logs", isDirectory: true)
+    try FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let driver = FakeGeminiDriver()
+    let coord = TaskCoordinator(
+        config: TaskCoordinator.Config(stateDir: dir, pollInterval: 5.0, settleSeconds: 2.0, fastSettleSeconds: 0.05),
+        driver: driver,
+        logTailer: DiagnosticLogTailer(logDirectory: logDir)
+    )
+    let t = try coord.submitTask(chatTitle: "Review Chat", prompt: "Quick check").get()
+    coord.tickSync()
+
+    let logFile = logDir.appendingPathComponent("diagnostic20261130-000001.log")
+    try "20261130 [AppFlow] agentModeTask: succeeded\n".write(to: logFile, atomically: true, encoding: .utf8)
+    driver.snapshots["Review Chat"] = ChatSnapshot(
+        hasWindow: true,
+        windowTitle: "Review Chat",
+        isBusy: false,
+        hasCopyButton: true,
+        blocks: ["Prior turn", "Quick check", "Fast reply"]
+    )
+    coord.tickSync()
+    Thread.sleep(forTimeInterval: 0.08)
+    coord.tickSync()
+
+    let done = coord.getTask(t.taskId)
+    check(done?.status == .completed && done?.reply == "Fast reply", "Expected completion via fastSettleSeconds (0.05s) without waiting 2.0s")
+}
+
+runTest("TaskCoordinator avoids switching chats during multi-chat polling and restores prior focus") {
+    let dir = makeTempDir("ag_focus_stability")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let driver = FakeGeminiDriver()
+    driver.chats = [
+        ChatInfo(title: "Main Chat"),
+        ChatInfo(title: "Chat A"),
+        ChatInfo(title: "Chat B"),
+    ]
+    driver.activeTitle = "Main Chat"
+    driver.snapshots["Main Chat"] = ChatSnapshot(hasWindow: true, windowTitle: "Main Chat", isBusy: false, blocks: ["User reading"])
+    driver.snapshots["Chat A"] = ChatSnapshot(hasWindow: true, windowTitle: "Chat A", isBusy: false, blocks: ["Base A"])
+    driver.snapshots["Chat B"] = ChatSnapshot(hasWindow: true, windowTitle: "Chat B", isBusy: false, blocks: ["Base B"])
+
+    let coord = TaskCoordinator(
+        config: TaskCoordinator.Config(stateDir: dir, pollInterval: 0.05, backgroundPollInterval: 5.0, settleSeconds: 0.05),
+        driver: driver,
+        logTailer: DiagnosticLogTailer(logDirectory: dir)
+    )
+
+    let tA = try coord.submitTask(chatTitle: "Chat A", prompt: "Prompt A").get()
+    let tB = try coord.submitTask(chatTitle: "Chat B", prompt: "Prompt B").get()
+    coord.tickSync()
+
+    check(coord.getTask(tA.taskId)?.status == .running && coord.getTask(tB.taskId)?.status == .running, "Expected both tasks running")
+    check(driver.activeTitle == "Main Chat", "Expected focus restored to 'Main Chat' after dispatch, got '\(driver.activeTitle)'")
+
+    // Both chats show .inProgress in sidebar -> polling must not switch chats at all
+    driver.openChatSwitches.removeAll()
+    driver.chats = [
+        ChatInfo(title: "Main Chat"),
+        ChatInfo(title: "Chat A", badge: .inProgress),
+        ChatInfo(title: "Chat B", badge: .inProgress),
+    ]
+    coord.tickSync()
+    coord.tickSync()
+    coord.tickSync()
+    check(driver.openChatSwitches.isEmpty, "Expected zero chat switches while badges are .inProgress, got \(driver.openChatSwitches)")
+    check(driver.activeTitle == "Main Chat", "Expected focus to remain on 'Main Chat'")
+
+    // Chat B enters .needsAttention via sidebar badge -> still zero chat switches
+    driver.chats = [
+        ChatInfo(title: "Main Chat"),
+        ChatInfo(title: "Chat A", badge: .inProgress),
+        ChatInfo(title: "Chat B", badge: .needsAttention),
+    ]
+    coord.tickSync()
+    check(coord.getTask(tB.taskId)?.status == .needsAttention, "Expected Chat B needsAttention from sidebar badge")
+    check(driver.openChatSwitches.isEmpty, "Expected zero chat switches for sidebar needsAttention, got \(driver.openChatSwitches)")
+    check(driver.activeTitle == "Main Chat", "Expected focus to remain on 'Main Chat'")
+
+    // Chat A becomes .ready -> peeks, settles, completes, and restores focus to 'Main Chat'
+    driver.chats = [
+        ChatInfo(title: "Main Chat"),
+        ChatInfo(title: "Chat A", badge: .ready),
+        ChatInfo(title: "Chat B", badge: .needsAttention),
+    ]
+    driver.snapshots["Chat A"] = ChatSnapshot(
+        hasWindow: true,
+        windowTitle: "Chat A",
+        isBusy: false,
+        hasCopyButton: true,
+        blocks: ["Base A", "Prompt A", "Done A"]
+    )
+    coord.tickSync()
+    check(driver.activeTitle == "Main Chat", "Expected focus restored to 'Main Chat' after settle peek")
+    Thread.sleep(forTimeInterval: 0.07)
+    coord.tickSync()
+    check(coord.getTask(tA.taskId)?.status == .completed && coord.getTask(tA.taskId)?.reply == "Done A", "Expected Chat A completed")
+    check(driver.activeTitle == "Main Chat", "Expected focus restored to 'Main Chat' after completion")
+
+    // readChatTranscript also restores prior active chat
+    let readRes = coord.readChatTranscript(chatTitle: "Chat A")
+    check((try? readRes.get().contains("Done A")) == true, "Expected transcript content")
+    check(driver.activeTitle == "Main Chat", "Expected focus restored to 'Main Chat' after readChatTranscript")
+}
+
+runTest("TaskCoordinator throttles badge-less background chat peeks until turnDone") {
+    let dir = makeTempDir("ag_bg_throttle")
+    let logDir = dir.appendingPathComponent("logs", isDirectory: true)
+    try FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let driver = FakeGeminiDriver()
+    driver.chats = [ChatInfo(title: "Main Chat"), ChatInfo(title: "Chat A"), ChatInfo(title: "Chat B")]
+    driver.activeTitle = "Main Chat"
+    driver.snapshots["Main Chat"] = ChatSnapshot(hasWindow: true, windowTitle: "Main Chat", isBusy: false, blocks: ["Home"])
+    driver.snapshots["Chat A"] = ChatSnapshot(hasWindow: true, windowTitle: "Chat A", isBusy: false, blocks: ["Base A"])
+    driver.snapshots["Chat B"] = ChatSnapshot(hasWindow: true, windowTitle: "Chat B", isBusy: false, blocks: ["Base B"])
+
+    let coord = TaskCoordinator(
+        config: TaskCoordinator.Config(stateDir: dir, pollInterval: 0.05, backgroundPollInterval: 5.0, settleSeconds: 0.05),
+        driver: driver,
+        logTailer: DiagnosticLogTailer(logDirectory: logDir)
+    )
+
+    let tA = try coord.submitTask(chatTitle: "Chat A", prompt: "Q A", mode: .chat).get()
+    let tB = try coord.submitTask(chatTitle: "Chat B", prompt: "Q B", mode: .chat).get()
+    coord.tickSync()
+    check(driver.activeTitle == "Main Chat", "Expected focus restored after dispatch")
+
+    driver.openChatSwitches.removeAll()
+    coord.tickSync()
+    coord.tickSync()
+    check(driver.openChatSwitches.isEmpty, "Expected zero background switches before turnDone/backgroundPollInterval, got \(driver.openChatSwitches)")
+
+    // Normal Chat mode logs removeStreamingConversation() when Chat A finishes
+    let logFile = logDir.appendingPathComponent("diagnostic20261130-000002.log")
+    try "20261130 [AppFlow] removeStreamingConversation()\n".write(to: logFile, atomically: true, encoding: .utf8)
+    driver.snapshots["Chat A"] = ChatSnapshot(hasWindow: true, windowTitle: "Chat A", isBusy: false, hasCopyButton: true, blocks: ["Base A", "Q A", "Reply A"])
+    driver.snapshots["Chat B"] = ChatSnapshot(hasWindow: true, windowTitle: "Chat B", isBusy: true, hasCopyButton: false, blocks: ["Base B", "Q B"])
+
+    coord.tickSync()
+    check(driver.activeTitle == "Main Chat", "Expected focus restored after turnDone peek")
+    Thread.sleep(forTimeInterval: 0.07)
+    coord.tickSync()
+    check(coord.getTask(tA.taskId)?.status == .completed && coord.getTask(tA.taskId)?.reply == "Reply A", "Expected Chat A completed")
+    check(coord.getTask(tB.taskId)?.status == .running, "Expected Chat B still running")
+    check(driver.activeTitle == "Main Chat", "Expected focus restored to 'Main Chat'")
+}
+
+runTest("TaskCoordinator serializes concurrent direct new-chat creation until auto-title appears") {
+    let dir = makeTempDir("ag_concurrent_new")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let driver = FakeGeminiDriver()
+    driver.directNewChatEnabled = true
+    let coord = TaskCoordinator(
+        config: TaskCoordinator.Config(stateDir: dir, pollInterval: 0.05, backgroundPollInterval: 5.0, settleSeconds: 0.05),
+        driver: driver,
+        logTailer: DiagnosticLogTailer(logDirectory: dir)
+    )
+
+    let t1 = try coord.submitTask(chatTitle: "Audit 1", prompt: "First audit", mode: .chat).get()
+    let t2 = try coord.submitTask(chatTitle: "Audit 2", prompt: "Second audit", mode: .chat).get()
+
+    // Tick 1: only Audit 1 opens 'New chat'; Audit 2 waits so it does not clobber Audit 1's window
+    coord.tickSync()
+    check(coord.getTask(t1.taskId)?.status == .running, "Expected Audit 1 running")
+    check(coord.getTask(t2.taskId)?.status == .queued, "Expected Audit 2 queued while Audit 1 awaits auto-title")
+    check(driver.preparedNewChats.count == 1, "Expected only 1 prepareNewConversation call so far")
+    check(driver.activeTitle == "New chat", "Expected window to remain on 'New chat' until auto-title arrives")
+
+    // Gemini assigns an auto-title to Audit 1
+    driver.activeTitle = "Auto Audit 1"
+    driver.chats.append(ChatInfo(title: "Auto Audit 1", badge: .inProgress))
+    driver.snapshots["Auto Audit 1"] = ChatSnapshot(hasWindow: true, windowTitle: "Auto Audit 1", isBusy: true, blocks: ["First audit"])
+
+    // Tick 2: Audit 1 records its auto-title and Audit 2 now dispatches cleanly in parallel
+    coord.tickSync()
+    check(coord.getTask(t1.taskId)?.chatTitle == "Auto Audit 1", "Expected Audit 1 to adopt auto-title")
+    check(coord.getTask(t2.taskId)?.status == .running, "Expected Audit 2 now running in parallel")
+    check(driver.preparedNewChats.count == 2, "Expected 2 prepareNewConversation calls total")
+}
+
+runTest("TaskCoordinator direct new chat does not hijack or rename an existing chat") {
+    let dir = makeTempDir("ag_no_hijack")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let driver = FakeGeminiDriver()
+    driver.directNewChatEnabled = true
+    driver.chats = [ChatInfo(title: "Work Notes")]
+    driver.activeTitle = "Work Notes"
+    driver.snapshots["Work Notes"] = ChatSnapshot(
+        hasWindow: true,
+        windowTitle: "Work Notes",
+        isBusy: false,
+        hasCopyButton: true,
+        blocks: ["Existing Q", "Existing A"]
+    )
+
+    let coord = TaskCoordinator(
+        config: TaskCoordinator.Config(stateDir: dir, pollInterval: 0.05, backgroundPollInterval: 0.05, settleSeconds: 0.05),
+        driver: driver,
+        logTailer: DiagnosticLogTailer(logDirectory: dir)
+    )
+
+    let tNew = try coord.submitTask(chatTitle: "Perf Audit", prompt: "Analyze bottlenecks", mode: .chat).get()
+    let tExisting = try coord.submitTask(chatTitle: "Work Notes", prompt: "Summarize notes", mode: .chat).get()
+
+    // Tick 1: Perf Audit opens 'New chat'; Work Notes must stay queued until Perf Audit gets its auto-title.
+    coord.tickSync()
+    check(coord.getTask(tNew.taskId)?.status == .running, "Expected Perf Audit running")
+    check(coord.getTask(tExisting.taskId)?.status == .queued, "Expected Work Notes deferred while Perf Audit awaits auto-title")
+    check(driver.activeTitle == "New chat", "Expected window to stay on 'New chat', got '\(driver.activeTitle)'")
+
+    // Simulate user clicking 'Work Notes' while Perf Audit is still unnamed -> must NOT hijack or rename Work Notes.
+    driver.activeTitle = "Work Notes"
+    coord.tickSync()
+    Thread.sleep(forTimeInterval: 0.07)
+    coord.tickSync()
+    check(coord.getTask(tNew.taskId)?.status == .running, "Perf Audit must not complete using Work Notes transcript")
+    check(coord.getTask(tNew.taskId)?.chatTitle == "Perf Audit", "Perf Audit must not adopt pre-existing 'Work Notes' title")
+    check(driver.renamedChats.isEmpty, "Must never rename pre-existing 'Work Notes'")
+
+    // Once Gemini assigns the real auto-title to Perf Audit, Perf Audit adopts it and Work Notes dispatches cleanly.
+    driver.activeTitle = "Auto Bottlenecks"
+    driver.chats.append(ChatInfo(title: "Auto Bottlenecks"))
+    driver.snapshots["Auto Bottlenecks"] = ChatSnapshot(
+        hasWindow: true,
+        windowTitle: "Auto Bottlenecks",
+        isBusy: false,
+        hasCopyButton: true,
+        blocks: ["Analyze bottlenecks", "Bottleneck report"]
+    )
+    coord.tickSync()
+    check(coord.getTask(tExisting.taskId)?.status == .running, "Expected Work Notes dispatched once Perf Audit adopted auto-title")
+
+    // Now Work Notes receives its own reply after dispatch.
+    driver.snapshots["Work Notes"] = ChatSnapshot(
+        hasWindow: true,
+        windowTitle: "Work Notes",
+        isBusy: false,
+        hasCopyButton: true,
+        blocks: ["Existing Q", "Existing A", "Summarize notes", "Summary done"]
+    )
+    Thread.sleep(forTimeInterval: 0.07)
+    coord.tickSync()
+    Thread.sleep(forTimeInterval: 0.07)
+    coord.tickSync()
+
+    let doneNew = coord.getTask(tNew.taskId)
+    let doneExisting = coord.getTask(tExisting.taskId)
+    check(doneNew?.status == .completed && doneNew?.reply == "Bottleneck report" && doneNew?.chatTitle == "Perf Audit",
+          "Expected Perf Audit completed with its own reply and title, got \(String(describing: doneNew))")
+    check(doneExisting?.status == .completed && doneExisting?.reply == "Summary done" && doneExisting?.chatTitle == "Work Notes",
+          "Expected Work Notes completed with its own reply and title, got \(String(describing: doneExisting))")
+    check(driver.renamedChats.count == 1 && driver.renamedChats[0] == ("Auto Bottlenecks", "Perf Audit"),
+          "Expected only Auto Bottlenecks renamed to Perf Audit, got \(driver.renamedChats)")
+}
+
+runTest("TaskCoordinator reconciles direct new chat after uncertainAfterPress") {
+    let dir = makeTempDir("ag_direct_uncertain")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let driver = FakeGeminiDriver()
+    driver.directNewChatEnabled = true
+    driver.nextSubmit = .uncertainAfterPress
+
+    let coord = TaskCoordinator(
+        config: TaskCoordinator.Config(stateDir: dir, pollInterval: 0.05, settleSeconds: 0.05, uncertainDispatchTimeout: 5.0),
+        driver: driver,
+        logTailer: DiagnosticLogTailer(logDirectory: dir)
+    )
+
+    let t = try coord.submitTask(chatTitle: "Uncertain New", prompt: "Verify recovery", mode: .chat).get()
+    coord.tickSync()
+    check(coord.getTask(t.taskId)?.status == .dispatching, "Expected dispatching after uncertainAfterPress")
+
+    // Prompt appears on the open 'New chat' window (before rename, 'Uncertain New' does not exist in sidebar).
+    driver.openChatSwitches.removeAll()
+    driver.snapshots["New chat"] = ChatSnapshot(
+        hasWindow: true,
+        windowTitle: "New chat",
+        isBusy: true,
+        blocks: ["Verify recovery"]
+    )
+    coord.tickSync()
+    check(coord.getTask(t.taskId)?.status == .running, "Expected direct new chat reconciled to .running")
+    check(driver.openChatSwitches.isEmpty, "Reconciling direct new chat must not call openChat on non-existent desired title")
+
+    // Auto-title and reply arrive -> completes and renames to 'Uncertain New'.
+    driver.activeTitle = "Auto Recovery"
+    driver.chats.append(ChatInfo(title: "Auto Recovery"))
+    driver.snapshots["Auto Recovery"] = ChatSnapshot(
+        hasWindow: true,
+        windowTitle: "Auto Recovery",
+        isBusy: false,
+        hasCopyButton: true,
+        blocks: ["Verify recovery", "Recovered reply"]
+    )
+    coord.tickSync()
+    Thread.sleep(forTimeInterval: 0.07)
+    coord.tickSync()
+
+    let done = coord.getTask(t.taskId)
+    check(done?.status == .completed && done?.reply == "Recovered reply" && done?.chatTitle == "Uncertain New",
+          "Expected reconciled direct new chat to complete and rename, got \(String(describing: done))")
+}
+
+runTest("TaskCoordinator direct new chat waits for auto-title on fast reply and prevents duplicate chats") {
+    let dir = makeTempDir("ag_fast_reply_dup")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let driver = FakeGeminiDriver()
+    driver.directNewChatEnabled = true
+    let coord = TaskCoordinator(
+        config: TaskCoordinator.Config(
+            stateDir: dir,
+            pollInterval: 0.05,
+            backgroundPollInterval: 0.05,
+            settleSeconds: 0.05,
+            autoTitleWaitTimeout: 1.0
+        ),
+        driver: driver,
+        logTailer: DiagnosticLogTailer(logDirectory: dir)
+    )
+
+    let t1 = try coord.submitTask(chatTitle: "Perf Audit", prompt: "First turn", mode: .chat).get()
+    coord.tickSync()
+
+    // Fast reply finishes while window is STILL 'New chat' -> must wait for auto-title instead of completing unrenamed.
+    driver.snapshots["New chat"] = ChatSnapshot(
+        hasWindow: true,
+        windowTitle: "New chat",
+        isBusy: false,
+        hasCopyButton: true,
+        blocks: ["First turn", "Fast answer"]
+    )
+    coord.tickSync()
+    Thread.sleep(forTimeInterval: 0.07)
+    coord.tickSync()
+    check(coord.getTask(t1.taskId)?.status == .running, "Expected fast reply on 'New chat' to wait for auto-title before completing")
+
+    // Auto-title arrives while still busy; submit a second task for the SAME desiredChatTitle 'Perf Audit'.
+    driver.activeTitle = "Auto Summary"
+    driver.chats.append(ChatInfo(title: "Auto Summary"))
+    driver.snapshots["Auto Summary"] = ChatSnapshot(
+        hasWindow: true,
+        windowTitle: "Auto Summary",
+        isBusy: true,
+        blocks: ["First turn"]
+    )
+    coord.tickSync()
+    check(coord.getTask(t1.taskId)?.chatTitle == "Auto Summary", "Expected t1 to adopt auto-title")
+
+    let t2 = try coord.submitTask(chatTitle: "Perf Audit", prompt: "Follow-up turn", mode: .chat).get()
+    coord.tickSync()
+    check(coord.getTask(t2.taskId)?.status == .queued, "Second task for same desiredChatTitle must stay queued while t1 is running")
+    check(driver.preparedNewChats.count == 1, "Must not create duplicate new chat for same desiredChatTitle")
+
+    // t1 finishes and renames 'Auto Summary' -> 'Perf Audit'; t2 then dispatches into the existing 'Perf Audit'.
+    driver.snapshots["Auto Summary"] = ChatSnapshot(
+        hasWindow: true,
+        windowTitle: "Auto Summary",
+        isBusy: false,
+        hasCopyButton: true,
+        blocks: ["First turn", "Fast answer"]
+    )
+    coord.tickSync()
+    Thread.sleep(forTimeInterval: 0.07)
+    coord.tickSync()
+
+    check(coord.getTask(t1.taskId)?.status == .completed && coord.getTask(t1.taskId)?.chatTitle == "Perf Audit",
+          "Expected t1 completed and renamed to Perf Audit")
+    check(coord.getTask(t2.taskId)?.status == .running, "Expected t2 to dispatch into renamed Perf Audit")
+    check(driver.preparedNewChats.count == 1, "t2 must reuse renamed Perf Audit without another prepareNewConversation")
+}
+
+runTest("TaskCoordinator recovers direct new chat awaitingAutoTitle across daemon restart") {
+    let dir = makeTempDir("ag_direct_restart")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let driver = FakeGeminiDriver()
+    driver.directNewChatEnabled = true
+    let coord1 = TaskCoordinator(
+        config: TaskCoordinator.Config(stateDir: dir, pollInterval: 0.05, settleSeconds: 0.05),
+        driver: driver,
+        logTailer: DiagnosticLogTailer(logDirectory: dir)
+    )
+    let t = try coord1.submitTask(chatTitle: "Restart Audit", prompt: "Check persistence", mode: .chat).get()
+    coord1.tickSync()
+    check(coord1.getTask(t.taskId)?.status == .running, "Expected running before restart")
+
+    // Simulate daemon restart after Gemini already auto-titled the window.
+    driver.activeTitle = "Auto Persistence"
+    driver.chats.append(ChatInfo(title: "Auto Persistence"))
+    driver.snapshots["Auto Persistence"] = ChatSnapshot(
+        hasWindow: true,
+        windowTitle: "Auto Persistence",
+        isBusy: false,
+        hasCopyButton: true,
+        blocks: ["Check persistence", "Persisted answer"]
+    )
+    let coord2 = TaskCoordinator(
+        config: TaskCoordinator.Config(stateDir: dir, pollInterval: 0.05, settleSeconds: 0.05),
+        driver: driver,
+        logTailer: DiagnosticLogTailer(logDirectory: dir)
+    )
+    coord2.tickSync()
+    Thread.sleep(forTimeInterval: 0.07)
+    coord2.tickSync()
+
+    let recovered = coord2.getTask(t.taskId)
+    check(recovered?.status == .completed && recovered?.reply == "Persisted answer" && recovered?.chatTitle == "Restart Audit",
+          "Expected recovered direct new chat to adopt auto-title, complete, and rename, got \(String(describing: recovered))")
+}
+
+runTest("TaskCoordinator.stop prevents post-stop settle and debounced ticks") {
+    let dir = makeTempDir("ag_stop_guard")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let driver = FakeGeminiDriver()
+    let coord = TaskCoordinator(
+        config: TaskCoordinator.Config(
+            stateDir: dir,
+            pollInterval: 10.0,
+            settleSeconds: 0.08,
+            tickDebounceInterval: 0.05
+        ),
+        driver: driver,
+        logTailer: DiagnosticLogTailer(logDirectory: dir)
+    )
+    let t = try coord.submitTask(chatTitle: "Review Chat", prompt: "Hello").get()
+    coord.start()
+    Thread.sleep(forTimeInterval: 0.05)
+
+    // Trigger settle window and a debounced tick, then immediately stop.
+    driver.snapshots["Review Chat"] = ChatSnapshot(
+        hasWindow: true,
+        windowTitle: "Review Chat",
+        isBusy: false,
+        hasCopyButton: true,
+        blocks: ["Prior turn", "Hello", "Reply"]
+    )
+    coord.tickSync()
+    coord.scheduleTick()
+    coord.stop()
+
+    // Sleep past both debounce (0.05s) and settle (0.08s) windows; stopped coordinator must not complete the task.
+    Thread.sleep(forTimeInterval: 0.16)
+    check(coord.getTask(t.taskId)?.status == .running,
+          "Stopped coordinator must not execute post-stop settle/debounced ticks, got \(String(describing: coord.getTask(t.taskId)?.status))")
+}
+
+runTest("TaskCoordinator follows Gemini two-stage title transition on direct new chats") {
+    let dir = makeTempDir("ag_two_stage_title")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let driver = FakeGeminiDriver()
+    driver.directNewChatEnabled = true
+    let coord = TaskCoordinator(
+        config: TaskCoordinator.Config(stateDir: dir, pollInterval: 0.05, settleSeconds: 0.05),
+        driver: driver,
+        logTailer: DiagnosticLogTailer(logDirectory: dir)
+    )
+
+    let prompt = "Read Package.swift in the attached workspace and list the executable target names in one sentence."
+    let t = try coord.submitTask(chatTitle: "Smoke Test", prompt: prompt, mode: .task).get()
+    coord.tickSync()
+    check(coord.getTask(t.taskId)?.status == .running, "Expected running after direct submit")
+
+    // Stage 1: Gemini sets temporary truncated-prompt title while still generating.
+    let tempTitle = "Read Package.swift in the attached workspace and list the ex…"
+    driver.activeTitle = tempTitle
+    driver.chats.append(ChatInfo(title: tempTitle, badge: .inProgress))
+    driver.snapshots[tempTitle] = ChatSnapshot(
+        hasWindow: true,
+        windowTitle: tempTitle,
+        isBusy: true,
+        blocks: [prompt]
+    )
+    coord.tickSync()
+    check(coord.getTask(t.taskId)?.chatTitle == tempTitle, "Expected temporary truncated title adopted")
+
+    // Stage 2: Gemini replaces temporary title with LLM-generated title and finishes the turn.
+    let generatedTitle = "Executable Target Identification"
+    driver.chats.removeAll { $0.title == tempTitle }
+    driver.chats.append(ChatInfo(title: generatedTitle))
+    driver.activeTitle = generatedTitle
+    driver.snapshots.removeValue(forKey: tempTitle)
+    driver.snapshots[generatedTitle] = ChatSnapshot(
+        hasWindow: true,
+        windowTitle: generatedTitle,
+        isBusy: false,
+        hasCopyButton: true,
+        blocks: [prompt, "The executable targets are AgyGeminiDaemon, agy-gemini, and agy-gemini-tests."]
+    )
+    coord.tickSync()
+    Thread.sleep(forTimeInterval: 0.07)
+    coord.tickSync()
+
+    let done = coord.getTask(t.taskId)
+    check(done?.status == .completed, "Expected completed after two-stage title transition, got \(String(describing: done?.status))")
+    check(done?.chatTitle == "Smoke Test", "Expected final rename to 'Smoke Test', got '\(done?.chatTitle ?? "")'")
+    check(done?.reply == "The executable targets are AgyGeminiDaemon, agy-gemini, and agy-gemini-tests.",
+          "Unexpected reply: '\(done?.reply ?? "")'")
+    check(driver.renamedChats.count == 1 && driver.renamedChats[0] == (generatedTitle, "Smoke Test"),
+          "Expected rename from generatedTitle to Smoke Test, got \(driver.renamedChats)")
+}
+
+runTest("GeminiAXObserver handles off-main-thread start, stop, and deallocation safely") {
+    let group = DispatchGroup()
+    for _ in 0..<25 {
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let obs = GeminiAXObserver()
+            obs.start(pid: getpid()) {}
+            obs.stop()
+            group.leave()
+        }
+    }
+    group.wait()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    check(true, "Completed off-main-thread observer lifecycle without crash")
+}
+
+let totals = harness.counts()
+let skipNote = totals.skipped > 0 ? ", \(totals.skipped) skipped" : ""
+print("\nSummary: \(totals.passed) passed, \(totals.failed) failed\(skipNote)")
+exit(totals.failed == 0 ? 0 : 1)

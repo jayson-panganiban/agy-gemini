@@ -29,9 +29,15 @@ final class ProcessLock {
     }
 }
 
-final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
+final class NotificationManager: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
     private let onFocusChat: (String) -> Void
-    private var enabled = false
+    private let lock = NSLock()
+    private var _enabled = false
+
+    private var enabled: Bool {
+        get { lock.withLock { _enabled } }
+        set { lock.withLock { _enabled = newValue } }
+    }
 
     init(onFocusChat: @escaping (String) -> Void) {
         self.onFocusChat = onFocusChat
@@ -40,8 +46,8 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
         guard Bundle.main.bundleIdentifier != nil else { return }
         let center = UNUserNotificationCenter.current()
         center.delegate = self
-        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
-            self.enabled = granted
+        center.requestAuthorization(options: [.alert, .sound]) { [weak self] granted, _ in
+            self?.enabled = granted
         }
     }
 
@@ -235,7 +241,7 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate {
 
         if !status.axTrusted {
             let accItem = NSMenuItem(
-                title: "Open Accessibility Settings…",
+                title: "Open Accessibility / Device Control Settings…",
                 action: #selector(openAccessibilitySettings),
                 keyEquivalent: ""
             )

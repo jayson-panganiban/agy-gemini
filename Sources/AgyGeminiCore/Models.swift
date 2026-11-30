@@ -27,18 +27,36 @@ public enum AppConstants {
     }
 
     public static func nowISO() -> String {
-        let fmt = ISO8601DateFormatter()
-        fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return fmt.string(from: Date())
+        Date().formatted(
+            .iso8601
+                .year().month().day()
+                .dateSeparator(.dash)
+                .dateTimeSeparator(.standard)
+                .time(includingFractionalSeconds: true)
+                .timeSeparator(.colon)
+                .timeZone(separator: .omitted)
+        )
+    }
+
+    public static func parseISO(_ iso: String) -> Date? {
+        if let d = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(iso) {
+            return d
+        }
+        return try? Date.ISO8601FormatStyle(includingFractionalSeconds: false).parse(iso)
     }
 
     public static func makeTaskID() -> String {
-        let fmt = DateFormatter()
-        fmt.locale = Locale(identifier: "en_US_POSIX")
-        fmt.timeZone = TimeZone(secondsFromGMT: 0)
-        fmt.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
+        let stamp = Date().formatted(
+            .iso8601
+                .year().month().day()
+                .dateSeparator(.omitted)
+                .dateTimeSeparator(.standard)
+                .time(includingFractionalSeconds: false)
+                .timeSeparator(.omitted)
+                .timeZone(separator: .omitted)
+        )
         let suffix = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased()
-        return "task_\(fmt.string(from: Date()))_\(suffix)"
+        return "task_\(stamp)_\(suffix)"
     }
 }
 
@@ -145,6 +163,8 @@ public struct TaskRecord: Codable, Sendable, Equatable {
     public var progressMessage: String?
     public var error: String?
     public var idempotentReplay: Bool?
+    public var baselineBlocks: [String]?
+    public var desiredChatTitle: String?
 
     public init(
         taskId: String,

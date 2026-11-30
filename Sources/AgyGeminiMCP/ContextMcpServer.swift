@@ -6,9 +6,8 @@ import Foundation
 final class ContextMcpStdioServer {
     static let serverName = "gemini-context"
     static let serverVersion = AppConstants.version
-    static let supportedVersions: Set<String> = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
-    static let defaultVersion = "2025-06-18"
-    static let maxLineBytes = 512 * 1024
+    static let supportedVersions = JsonRpcStdioTransport.supportedVersions
+    static let defaultVersion = JsonRpcStdioTransport.defaultVersion
     static let maxListedSupportingFiles = 50
     static let maxFileBytes = 2 * 1024 * 1024
 
@@ -108,69 +107,19 @@ final class ContextMcpStdioServer {
         ],
     ]
 
-    private let inFD: Int32
-    private let outFD: Int32
+    private let transport: JsonRpcStdioTransport
     private let env: [String: String]
 
     init(inFD: Int32, outFD: Int32, env: [String: String] = ProcessInfo.processInfo.environment) {
-        self.inFD = inFD
-        self.outFD = outFD
+        self.transport = JsonRpcStdioTransport(inFD: inFD, outFD: outFD, logTag: Self.serverName)
         self.env = env
     }
 
     // MARK: - Main Loop
 
     func serve() -> Int32 {
-        signal(SIGPIPE, SIG_IGN)
-        var lineBuf = Data()
-        var chunk = [UInt8](repeating: 0, count: 4096)
-        var droppingOversized = false
-
-        while true {
-            let n = Darwin.read(inFD, &chunk, chunk.count)
-            if n < 0 {
-                if errno == EINTR { continue }
-                break
-            }
-            if n == 0 {
-                if !droppingOversized && !lineBuf.isEmpty {
-                    processRawLine(lineBuf)
-                }
-                break
-            }
-
-            var start = 0
-            while start < n {
-                if let nlOffset = chunk[start..<n].firstIndex(of: 0x0A) {
-                    if droppingOversized {
-                        droppingOversized = false
-                        lineBuf.removeAll(keepingCapacity: true)
-                    } else {
-                        let partCount = nlOffset - start
-                        if lineBuf.count + partCount > Self.maxLineBytes {
-                            lineBuf.removeAll(keepingCapacity: true)
-                            sendFrame(makeError(id: nil, code: -32600, message: "Invalid Request: frame too large"))
-                        } else {
-                            lineBuf.append(contentsOf: chunk[start..<nlOffset])
-                            processRawLine(lineBuf)
-                            lineBuf.removeAll(keepingCapacity: true)
-                        }
-                    }
-                    start = nlOffset + 1
-                } else {
-                    if !droppingOversized {
-                        let partCount = n - start
-                        if lineBuf.count + partCount > Self.maxLineBytes {
-                            droppingOversized = true
-                            lineBuf.removeAll(keepingCapacity: true)
-                            sendFrame(makeError(id: nil, code: -32600, message: "Invalid Request: frame too large"))
-                        } else {
-                            lineBuf.append(contentsOf: chunk[start..<n])
-                        }
-                    }
-                    start = n
-                }
-            }
+        transport.readLoop { line in
+            processRawLine(line)
         }
         return 0
     }
@@ -377,7 +326,7 @@ final class ContextMcpStdioServer {
                     "title": skill.title,
                     "description": skill.description,
                     "disable_model_invocation": skill.disableModelInvocation,
-                    "has_supporting_files": !listSupportingFiles(skillDir: skill.directory).isEmpty,
+                    "has_supporting_files": hasSupportingFiles(skillDir: skill.directory),
                 ])
             }
             let data = try JSONSerialization.data(withJSONObject: items, options: [.sortedKeys])
@@ -750,6 +699,46 @@ final class ContextMcpStdioServer {
         return target
     }
 
+    private func hasSupportingFiles(skillDir: URL) -> Bool {
+        let fm = FileManager.default
+        let rootResolved = skillDir.resolvingSymlinksInPath().standardizedFileURL
+        let rootPrefix = rootResolved.path.hasSuffix("/") ? rootResolved.path : rootResolved.path + "/"
+        var stack: [(URL, String)] = [(rootResolved, "")]
+
+        while let (dir, relPrefix) = stack.popLast() {
+            guard let dirEntries = try? fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey],
+                options: []
+            ) else {
+                continue
+            }
+            for entry in dirEntries {
+                let name = entry.lastPathComponent
+                if name.hasPrefix(".") { continue }
+                let rel = relPrefix.isEmpty ? name : "\(relPrefix)/\(name)"
+                guard let vals = try? entry.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey]) else {
+                    continue
+                }
+                if vals.isSymbolicLink == true {
+                    let resolved = entry.resolvingSymlinksInPath().standardizedFileURL
+                    var targetIsDir: ObjCBool = false
+                    if resolved.path.hasPrefix(rootPrefix),
+                       fm.fileExists(atPath: resolved.path, isDirectory: &targetIsDir),
+                       !targetIsDir.boolValue,
+                       rel != "SKILL.md" {
+                        return true
+                    }
+                } else if vals.isDirectory == true {
+                    stack.append((entry, rel))
+                } else if vals.isRegularFile == true, rel != "SKILL.md" {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     private func listSupportingFiles(skillDir: URL) -> [String] {
         let fm = FileManager.default
         let rootResolved = skillDir.resolvingSymlinksInPath().standardizedFileURL
@@ -989,56 +978,22 @@ final class ContextMcpStdioServer {
     // MARK: - JSON-RPC Helpers
 
     private func validRequestID(_ value: Any?) -> Bool {
-        guard let value else { return false }
-        if value is String { return true }
-        if let num = value as? NSNumber {
-            if CFGetTypeID(num) == CFBooleanGetTypeID() { return false }
-            let d = num.doubleValue
-            return d.isFinite && floor(d) == d
-        }
-        return false
+        JsonRpcStdioTransport.validRequestID(value)
     }
 
     private func toolResult(_ text: String, isError: Bool) -> [String: Any] {
-        [
-            "content": [["type": "text", "text": text]],
-            "isError": isError,
-        ]
+        JsonRpcStdioTransport.toolTextResult(text, isError: isError)
     }
 
     private func makeResult(id: Any, result: [String: Any]) -> [String: Any] {
-        ["jsonrpc": "2.0", "id": id, "result": result]
+        JsonRpcStdioTransport.makeResult(id: id, result: result)
     }
 
     private func makeError(id: Any?, code: Int, message: String) -> [String: Any] {
-        [
-            "jsonrpc": "2.0",
-            "id": id ?? NSNull(),
-            "error": ["code": code, "message": message],
-        ]
+        JsonRpcStdioTransport.makeError(id: id, code: code, message: message)
     }
 
     private func sendFrame(_ obj: [String: Any]) {
-        var data: Data
-        do {
-            data = try JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])
-        } catch {
-            fputs("[\(Self.serverName)] failed to encode frame: \(error)\n", stderr)
-            return
-        }
-        data.append(0x0A)
-        data.withUnsafeBytes { raw in
-            var sent = 0
-            while sent < raw.count {
-                let n = Darwin.write(outFD, raw.baseAddress!.advanced(by: sent), raw.count - sent)
-                if n < 0 {
-                    if errno == EINTR { continue }
-                    fputs("[\(Self.serverName)] write failed: errno=\(errno)\n", stderr)
-                    break
-                }
-                if n == 0 { break }
-                sent += n
-            }
-        }
+        transport.sendFrame(obj, sortedKeys: true)
     }
 }

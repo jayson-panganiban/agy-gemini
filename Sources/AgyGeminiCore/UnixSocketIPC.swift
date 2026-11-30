@@ -235,7 +235,11 @@ public final class UnixSocketServer: @unchecked Sendable {
             var sent = 0
             while sent < raw.count {
                 let n = Darwin.write(fd, raw.baseAddress!.advanced(by: sent), raw.count - sent)
-                if n <= 0 { break }
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if n == 0 { break }
                 sent += n
             }
         }
@@ -243,9 +247,11 @@ public final class UnixSocketServer: @unchecked Sendable {
 
     static func readLine(fd: Int32, maxBytes: Int) -> Data? {
         var buffer = Data()
-        var byte: UInt8 = 0
+        var chunk = [UInt8](repeating: 0, count: 4096)
         while buffer.count < maxBytes {
-            let n = Darwin.read(fd, &byte, 1)
+            let remaining = maxBytes - buffer.count
+            let toRead = min(chunk.count, remaining)
+            let n = Darwin.read(fd, &chunk, toRead)
             if n == 0 {
                 return buffer.isEmpty ? nil : buffer
             }
@@ -253,10 +259,11 @@ public final class UnixSocketServer: @unchecked Sendable {
                 if errno == EINTR { continue }
                 return nil
             }
-            if byte == 0x0A {
+            if let nlIdx = chunk[0..<n].firstIndex(of: 0x0A) {
+                buffer.append(contentsOf: chunk[0..<nlIdx])
                 return buffer
             }
-            buffer.append(byte)
+            buffer.append(contentsOf: chunk[0..<n])
         }
         return nil
     }
@@ -272,6 +279,7 @@ public final class UnixSocketClient: @unchecked Sendable {
 
     public func send(
         _ request: IPCRequest,
+        timeoutSeconds: TimeInterval? = nil,
         cancelCheck: (@Sendable () -> Bool)? = nil,
         onProgress: (@Sendable (String) -> Void)? = nil
     ) throws -> IPCFrame {
@@ -288,7 +296,7 @@ public final class UnixSocketClient: @unchecked Sendable {
         var one: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
 
-        var tv = timeval(tv_sec: 1, tv_usec: 0)
+        var tv = timeval(tv_sec: 0, tv_usec: 150_000)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
         var addr = sockaddr_un()
@@ -312,16 +320,31 @@ public final class UnixSocketClient: @unchecked Sendable {
             var sent = 0
             while sent < raw.count {
                 let n = Darwin.write(fd, raw.baseAddress!.advanced(by: sent), raw.count - sent)
-                if n <= 0 { throw IPCError.ioFailed("write failed") }
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    throw IPCError.ioFailed("write failed: \(errno)")
+                }
+                if n == 0 { throw IPCError.ioFailed("write failed: EOF") }
                 sent += n
             }
         }
+
+        let effectiveTimeout: TimeInterval = timeoutSeconds ?? {
+            if let waitSec = request.waitSeconds, waitSec > 0 {
+                return min(360.0, waitSec + 20.0)
+            }
+            return 30.0
+        }()
+        let deadline = Date().addingTimeInterval(max(1.0, effectiveTimeout))
 
         var lineBuf = Data()
         var chunk = [UInt8](repeating: 0, count: 4096)
         while true {
             if let cancelCheck, cancelCheck() {
                 throw IPCError.ioFailed("cancelled")
+            }
+            if Date() >= deadline {
+                throw IPCError.ioFailed("timed out waiting for daemon response")
             }
             let n = Darwin.read(fd, &chunk, chunk.count)
             if n < 0 {

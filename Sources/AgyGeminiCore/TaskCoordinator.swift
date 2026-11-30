@@ -6,7 +6,11 @@ public final class TaskCoordinator: @unchecked Sendable {
     public struct Config: Sendable {
         public var stateDir: URL
         public var pollInterval: TimeInterval
+        public var backgroundPollInterval: TimeInterval
         public var settleSeconds: TimeInterval
+        public var fastSettleSeconds: TimeInterval
+        public var tickDebounceInterval: TimeInterval
+        public var autoTitleWaitTimeout: TimeInterval
         public var taskTimeout: TimeInterval
         public var uncertainDispatchTimeout: TimeInterval
         public var maxDispatchRetries: Int
@@ -14,14 +18,22 @@ public final class TaskCoordinator: @unchecked Sendable {
         public init(
             stateDir: URL = AppConstants.defaultStateDir(),
             pollInterval: TimeInterval = 1.5,
+            backgroundPollInterval: TimeInterval? = nil,
             settleSeconds: TimeInterval = 2.0,
+            fastSettleSeconds: TimeInterval = 0.5,
+            tickDebounceInterval: TimeInterval = 0.2,
+            autoTitleWaitTimeout: TimeInterval = 5.0,
             taskTimeout: TimeInterval = 900.0,
             uncertainDispatchTimeout: TimeInterval = 90.0,
             maxDispatchRetries: Int = 3
         ) {
             self.stateDir = stateDir
             self.pollInterval = pollInterval
+            self.backgroundPollInterval = backgroundPollInterval ?? (pollInterval * 4.0)
             self.settleSeconds = settleSeconds
+            self.fastSettleSeconds = fastSettleSeconds
+            self.tickDebounceInterval = tickDebounceInterval
+            self.autoTitleWaitTimeout = autoTitleWaitTimeout
             self.taskTimeout = taskTimeout
             self.uncertainDispatchTimeout = uncertainDispatchTimeout
             self.maxDispatchRetries = maxDispatchRetries
@@ -33,6 +45,12 @@ public final class TaskCoordinator: @unchecked Sendable {
         var sawDone: Bool = false
         var lastCandidate: String?
         var stableSince: Date?
+        var sawInProgressBadge: Bool = false
+        var lastCheckedBadge: ChatBadge?
+        var lastBackgroundCheckAt: Date?
+        var awaitingAutoTitle: Bool = false
+        var preExistingTitles: Set<String> = []
+        var autoTitleWaitSince: Date?
     }
 
     private final class Waiter: @unchecked Sendable {
@@ -65,10 +83,14 @@ public final class TaskCoordinator: @unchecked Sendable {
     private let workQueue = DispatchQueue(label: "local.agy-gemini.coordinator")
     private let stateLock = NSLock()
     private var tasks: [String: TaskRecord] = [:]
+    private var nextSequence: UInt64 = 0
+    private var taskSequence: [String: UInt64] = [:]
     private var ephemeral: [String: EphemeralState] = [:]
     private var waiters: [UUID: Waiter] = [:]
     private var lastError: String?
     private var timer: DispatchSourceTimer?
+    private var pendingDebouncedTick: DispatchWorkItem?
+    private var pendingSettleTick: DispatchWorkItem?
     private var eventListeners: [UUID: @Sendable (DaemonEvent) -> Void] = [:]
 
     private let tasksDir: URL
@@ -110,21 +132,98 @@ public final class TaskCoordinator: @unchecked Sendable {
         stateLock.lock()
         let activeTimer = timer
         timer = nil
+        let debounced = pendingDebouncedTick
+        pendingDebouncedTick = nil
+        let settle = pendingSettleTick
+        pendingSettleTick = nil
         let activeWaiters = Array(waiters.values)
         waiters.removeAll()
         stateLock.unlock()
         activeTimer?.cancel()
+        debounced?.cancel()
+        settle?.cancel()
         logTailer.stopWatching()
         for w in activeWaiters {
             w.signalDone()
         }
     }
 
-    /// Wake the coordinator immediately (e.g. from AXObserver or new submission).
-    public func scheduleTick() {
-        workQueue.async { [weak self] in
-            self?.tickLocked()
+    /// Wake the coordinator (debounced by default so AXObserver layout bursts don't flood AX IPC).
+    public func scheduleTick(immediate: Bool = false) {
+        if immediate || config.tickDebounceInterval <= 0 {
+            stateLock.lock()
+            guard timer != nil else {
+                stateLock.unlock()
+                return
+            }
+            let prev = pendingDebouncedTick
+            pendingDebouncedTick = nil
+            stateLock.unlock()
+            prev?.cancel()
+            workQueue.async { [weak self] in
+                guard let self else { return }
+                let active = self.stateLock.withLock { self.timer != nil }
+                guard active else { return }
+                self.tickLocked()
+            }
+            return
         }
+
+        stateLock.lock()
+        guard timer != nil else {
+            stateLock.unlock()
+            return
+        }
+        if pendingDebouncedTick != nil {
+            stateLock.unlock()
+            return
+        }
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            self.pendingDebouncedTick = nil
+            let active = (self.timer != nil)
+            self.stateLock.unlock()
+            guard active else { return }
+            self.tickLocked()
+        }
+        pendingDebouncedTick = item
+        stateLock.unlock()
+        workQueue.asyncAfter(deadline: .now() + config.tickDebounceInterval, execute: item)
+    }
+
+    private func scheduleSettleCheck(after delay: TimeInterval) {
+        stateLock.lock()
+        guard timer != nil else {
+            stateLock.unlock()
+            return
+        }
+        let prev = pendingSettleTick
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            self.pendingSettleTick = nil
+            let active = (self.timer != nil)
+            self.stateLock.unlock()
+            guard active else { return }
+            self.tickLocked()
+        }
+        pendingSettleTick = item
+        stateLock.unlock()
+        prev?.cancel()
+        workQueue.asyncAfter(deadline: .now() + max(0.05, delay), execute: item)
+    }
+
+    private func compareTasksLocked(_ a: TaskRecord, _ b: TaskRecord) -> Bool {
+        if a.createdAt != b.createdAt { return a.createdAt < b.createdAt }
+        let sa = taskSequence[a.taskId] ?? UInt64.max
+        let sb = taskSequence[b.taskId] ?? UInt64.max
+        if sa != sb { return sa < sb }
+        return a.taskId < b.taskId
+    }
+
+    private func orderedTasksLocked() -> [TaskRecord] {
+        tasks.values.sorted(by: compareTasksLocked)
     }
 
     /// Synchronous single scan cycle (useful for deterministic unit tests).
@@ -156,7 +255,7 @@ public final class TaskCoordinator: @unchecked Sendable {
         let locked = driver.isScreenLocked()
         let running = driver.geminiPID() != nil
         stateLock.lock()
-        let all = Array(tasks.values).sorted { $0.createdAt < $1.createdAt }
+        let all = orderedTasksLocked()
         let err = lastError
         stateLock.unlock()
 
@@ -202,10 +301,17 @@ public final class TaskCoordinator: @unchecked Sendable {
         guard !driver.isScreenLocked() else { return .failure(.screenLocked) }
         guard let pid = driver.geminiPID() else { return .failure(.geminiNotRunning) }
         return workQueue.sync {
+            let previousTitle = driver.activeChatTitle(pid: pid)
             guard driver.openChat(pid: pid, title: chatTitle) else {
                 return .failure(.chatNotFound(chatTitle))
             }
             let snap = driver.snapshotChat(pid: pid)
+            if let prev = previousTitle,
+               !prev.isEmpty,
+               !GeminiAXSelectors.newChatTitles.contains(prev),
+               prev != chatTitle {
+                _ = driver.openChat(pid: pid, title: prev)
+            }
             let cleaned = snap.blocks.filter { !TranscriptDiff.isChrome($0) }
             return .success(cleaned.joined(separator: "\n"))
         }
@@ -248,7 +354,7 @@ public final class TaskCoordinator: @unchecked Sendable {
         var resolvedWorkspace: String?
         if let ws = workspace?.trimmingCharacters(in: .whitespacesAndNewlines), !ws.isEmpty {
             let expanded = (ws as NSString).expandingTildeInPath
-            let url = URL(fileURLWithPath: expanded).standardizedFileURL
+            let url = URL(fileURLWithPath: expanded).standardizedFileURL.resolvingSymlinksInPath()
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else {
                 return .failure(.workspaceNotFound(url.path))
@@ -261,7 +367,7 @@ public final class TaskCoordinator: @unchecked Sendable {
             var checked: [String] = []
             for raw in rawFiles {
                 let expanded = (raw.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
-                let url = URL(fileURLWithPath: expanded).standardizedFileURL
+                let url = URL(fileURLWithPath: expanded).standardizedFileURL.resolvingSymlinksInPath()
                 var isDir: ObjCBool = false
                 guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {
                     return .failure(.fileNotFound(url.path))
@@ -295,6 +401,8 @@ public final class TaskCoordinator: @unchecked Sendable {
             status: .queued
         )
         tasks[record.taskId] = record
+        nextSequence &+= 1
+        taskSequence[record.taskId] = nextSequence
         persistTaskLocked(record)
         if let key = idempotencyKey?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
             let idemFile = idemPath(chat: trimmedChat, key: key)
@@ -304,7 +412,7 @@ public final class TaskCoordinator: @unchecked Sendable {
         stateLock.unlock()
 
         if isRunning {
-            scheduleTick()
+            scheduleTick(immediate: true)
         }
         return .success(record)
     }
@@ -318,7 +426,7 @@ public final class TaskCoordinator: @unchecked Sendable {
     public func listAllTasks() -> [TaskRecord] {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return tasks.values.sorted { $0.createdAt < $1.createdAt }
+        return orderedTasksLocked()
     }
 
     /// Block caller until `taskId` finishes, enters `needs_attention`, or `timeoutSeconds` elapses.
@@ -363,16 +471,50 @@ public final class TaskCoordinator: @unchecked Sendable {
         let pid = driver.geminiPID()
 
         let logEvents = logTailer.pollEvents()
+        let sawLogTurnDone = logEvents.contains(.turnDone)
         applyLogEvents(logEvents)
 
         guard axTrusted, !locked, let pid else {
             return
         }
 
-        reconcileDispatching(pid: pid)
-        pollRunningTasks(pid: pid)
-        dispatchQueuedTasks(pid: pid)
+        let initialActiveTitle = driver.activeChatTitle(pid: pid)
+        var didSwitchChat = false
+        var renamedTitles: [String: String] = [:]
+
+        reconcileDispatching(pid: pid, didSwitchChat: &didSwitchChat)
+        pollRunningTasks(
+            pid: pid,
+            sawLogTurnDone: sawLogTurnDone,
+            didSwitchChat: &didSwitchChat,
+            renamedTitles: &renamedTitles
+        )
+        dispatchQueuedTasks(pid: pid, didSwitchChat: &didSwitchChat)
+
+        if didSwitchChat,
+           let initialActiveTitle,
+           !initialActiveTitle.isEmpty,
+           !GeminiAXSelectors.newChatTitles.contains(initialActiveTitle),
+           !hasUnnamedDirectNewChat() {
+            let restoreTitle = renamedTitles[initialActiveTitle] ?? initialActiveTitle
+            if driver.activeChatTitle(pid: pid) != restoreTitle {
+                _ = driver.openChat(pid: pid, title: restoreTitle)
+            }
+        }
+
         pruneOldTasks()
+    }
+
+    private func hasUnnamedDirectNewChat() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return tasks.values.contains { task in
+            guard task.status == .dispatching || task.status == .running || task.status == .needsAttention,
+                  task.desiredChatTitle != nil else {
+                return false
+            }
+            return ephemeral[task.taskId]?.awaitingAutoTitle == true
+        }
     }
 
     private func applyLogEvents(_ events: [GeminiLogEvent]) {
@@ -381,9 +523,12 @@ public final class TaskCoordinator: @unchecked Sendable {
 
         stateLock.lock()
         let runningIds = tasks.values.filter { $0.status == .running }.map(\.taskId)
-        for tid in runningIds {
-            guard var task = tasks[tid] else { continue }
-            var eph = ephemeral[tid] ?? EphemeralState()
+        // Gemini.app emits a single shared diagnostic log without conversation IDs.
+        // Only attribute log-level turnDone/progress when a single task is running
+        // so concurrent chats cannot cross-contaminate completion state; multi-chat
+        // tasks still complete cleanly via per-chat AX snapshot + settle window.
+        if runningIds.count == 1, let tid = runningIds.first, var task = tasks[tid] {
+            var eph = ephemeral[tid] ?? EphemeralState(baselineBlocks: task.baselineBlocks ?? [])
             var newMsg: String?
             for ev in events {
                 switch ev {
@@ -420,30 +565,67 @@ public final class TaskCoordinator: @unchecked Sendable {
         }
     }
 
-    private func reconcileDispatching(pid: pid_t) {
+    private func reconcileDispatching(pid: pid_t, didSwitchChat: inout Bool) {
         stateLock.lock()
-        let dispatching = tasks.values.filter { $0.status == .dispatching }
+        let dispatching = orderedTasksLocked().filter { $0.status == .dispatching }
         stateLock.unlock()
 
         let now = Date()
         for task in dispatching {
             stateLock.lock()
-            let baseline = ephemeral[task.taskId]?.baselineBlocks ?? []
+            var eph = ephemeral[task.taskId] ?? EphemeralState(
+                baselineBlocks: task.baselineBlocks ?? [],
+                awaitingAutoTitle: task.desiredChatTitle != nil && task.chatTitle == task.desiredChatTitle
+            )
             stateLock.unlock()
 
-            if driver.openChat(pid: pid, title: task.chatTitle) {
+            let isDirectAwaiting = (task.desiredChatTitle != nil) && eph.awaitingAutoTitle
+            if isDirectAwaiting {
                 let snap = driver.snapshotChat(pid: pid)
-                if TranscriptDiff.promptAppearedAfterBaseline(
-                    baselineBlocks: baseline,
-                    currentBlocks: snap.blocks,
-                    sentPrompt: task.prompt
-                ) {
-                    updateTask(task.taskId) { t in
-                        guard t.status == .dispatching else { return }
-                        t.status = .running
-                        t.progressMessage = "Confirmed prompt in Gemini.app"
+                if snap.hasWindow {
+                    let winTitle = snap.windowTitle ?? ""
+                    let isNewTitle = GeminiAXSelectors.newChatTitles.contains(winTitle)
+                    let isPlausibleTitle = isNewTitle || !eph.preExistingTitles.contains(winTitle)
+                    if isPlausibleTitle,
+                       TranscriptDiff.promptAppearedAfterBaseline(
+                           baselineBlocks: eph.baselineBlocks,
+                           currentBlocks: snap.blocks,
+                           sentPrompt: task.prompt
+                       ) {
+                        var adoptedTitle: String?
+                        if !winTitle.isEmpty && !isNewTitle {
+                            eph.awaitingAutoTitle = false
+                            adoptedTitle = winTitle
+                        }
+                        stateLock.lock()
+                        ephemeral[task.taskId] = eph
+                        stateLock.unlock()
+                        updateTask(task.taskId) { t in
+                            guard t.status == .dispatching else { return }
+                            if let adoptedTitle { t.chatTitle = adoptedTitle }
+                            t.status = .running
+                            t.progressMessage = "Confirmed prompt in Gemini.app"
+                        }
+                        continue
                     }
-                    continue
+                }
+            } else {
+                let wasOpen = (driver.activeChatTitle(pid: pid) == task.chatTitle)
+                if driver.openChat(pid: pid, title: task.chatTitle) {
+                    if !wasOpen { didSwitchChat = true }
+                    let snap = driver.snapshotChat(pid: pid)
+                    if TranscriptDiff.promptAppearedAfterBaseline(
+                        baselineBlocks: eph.baselineBlocks,
+                        currentBlocks: snap.blocks,
+                        sentPrompt: task.prompt
+                    ) {
+                        updateTask(task.taskId) { t in
+                            guard t.status == .dispatching else { return }
+                            t.status = .running
+                            t.progressMessage = "Confirmed prompt in Gemini.app"
+                        }
+                        continue
+                    }
                 }
             }
 
@@ -463,15 +645,38 @@ public final class TaskCoordinator: @unchecked Sendable {
         }
     }
 
-    private func pollRunningTasks(pid: pid_t) {
+    private func pollRunningTasks(
+        pid: pid_t,
+        sawLogTurnDone: Bool,
+        didSwitchChat: inout Bool,
+        renamedTitles: inout [String: String]
+    ) {
         stateLock.lock()
-        let active = tasks.values.filter { $0.status == .running || $0.status == .needsAttention }
+        let activeOrdered = orderedTasksLocked().filter { $0.status == .running || $0.status == .needsAttention }
+        let awaitingIds = Set(activeOrdered.compactMap { task -> String? in
+            guard task.desiredChatTitle != nil else { return nil }
+            return ephemeral[task.taskId]?.awaitingAutoTitle == true ? task.taskId : nil
+        })
         stateLock.unlock()
-        guard !active.isEmpty else { return }
+        guard !activeOrdered.isEmpty else { return }
 
-        let chatList = driver.listChats(pid: pid)
-        let badgesByTitle = Dictionary(chatList.chats.map { ($0.title, $0.badge) }, uniquingKeysWith: { a, _ in a })
+        var currentWindowTitle = driver.activeChatTitle(pid: pid)
+        let badgesByTitle = driver.sidebarBadges(pid: pid)
         let now = Date()
+        var nextSettleDelay: TimeInterval?
+        var hasUnnamedDirect = hasUnnamedDirectNewChat()
+
+        // Inspect any task awaiting auto-title first, then whichever task is already open,
+        // preserving deterministic FIFO order on ties.
+        let active = activeOrdered.sorted { a, b in
+            let aAwait = awaitingIds.contains(a.taskId)
+            let bAwait = awaitingIds.contains(b.taskId)
+            if aAwait != bAwait { return aAwait }
+            let aOpen = (currentWindowTitle == a.chatTitle)
+            let bOpen = (currentWindowTitle == b.chatTitle)
+            if aOpen != bOpen { return aOpen }
+            return false
+        }
 
         for task in active {
             let tid = task.taskId
@@ -487,16 +692,164 @@ public final class TaskCoordinator: @unchecked Sendable {
                 continue
             }
 
-            let badge = badgesByTitle[task.chatTitle] ?? nil
-            guard driver.openChat(pid: pid, title: task.chatTitle) else { continue }
+            stateLock.lock()
+            var eph = ephemeral[tid] ?? EphemeralState(baselineBlocks: task.baselineBlocks ?? [])
+            stateLock.unlock()
+
+            let isAwaitingAutoTitle = (task.desiredChatTitle != nil) && (
+                eph.awaitingAutoTitle
+                    || (task.chatTitle == task.desiredChatTitle && GeminiAXSelectors.newChatTitles.contains(currentWindowTitle ?? ""))
+            )
+            // Gemini.app uses a two-stage title for new chats: first a truncated-prompt title,
+            // then an LLM-generated auto-title. If our previously adopted title disappeared from
+            // the sidebar and the active window holds a brand-new title, follow the rename.
+            let isRelocatingAutoTitle: Bool = {
+                guard !isAwaitingAutoTitle,
+                      task.desiredChatTitle != nil,
+                      currentWindowTitle != task.chatTitle,
+                      badgesByTitle.index(forKey: task.chatTitle) == nil,
+                      let cur = currentWindowTitle,
+                      !cur.isEmpty,
+                      !GeminiAXSelectors.newChatTitles.contains(cur),
+                      !eph.preExistingTitles.contains(cur) else {
+                    return false
+                }
+                return true
+            }()
+            let isCurrentlyOpen = isAwaitingAutoTitle || isRelocatingAutoTitle || (currentWindowTitle == task.chatTitle)
+            let requiredSettle = eph.sawDone ? min(config.settleSeconds, config.fastSettleSeconds) : config.settleSeconds
+
+            if !isCurrentlyOpen {
+                if hasUnnamedDirect {
+                    // Do not switch Gemini.app away from an unnamed 'New chat' window while it awaits its auto-title.
+                    continue
+                }
+                let bgBadge = badgesByTitle[task.chatTitle] ?? nil
+                if bgBadge == .inProgress {
+                    eph.sawInProgressBadge = true
+                    eph.lastCheckedBadge = .inProgress
+                    eph.stableSince = nil
+                    eph.lastBackgroundCheckAt = now
+                    stateLock.lock()
+                    ephemeral[tid] = eph
+                    stateLock.unlock()
+                    if task.status == .needsAttention {
+                        updateTask(tid) { t in
+                            guard t.status == .needsAttention else { return }
+                            t.status = .running
+                            t.attentionReason = nil
+                            t.progressMessage = "Resumed after user confirmation"
+                        }
+                    }
+                    continue
+                }
+                if bgBadge == .needsAttention {
+                    eph.lastCheckedBadge = .needsAttention
+                    eph.stableSince = nil
+                    stateLock.lock()
+                    ephemeral[tid] = eph
+                    stateLock.unlock()
+                    transitionToNeedsAttention(tid: tid, reason: "sidebar_needs_attention")
+                    continue
+                }
+
+                let readyCooldown = min(config.backgroundPollInterval, max(config.pollInterval, 1.5))
+                let badgeTransitionedToReady = (bgBadge == .ready && eph.lastCheckedBadge != .ready)
+                let readyRecheckDue = (bgBadge == .ready && now.timeIntervalSince(eph.lastBackgroundCheckAt ?? .distantPast) >= readyCooldown)
+                let inProgressCleared = (bgBadge == nil && eph.sawInProgressBadge)
+                let attentionCleared = (bgBadge == nil && task.status == .needsAttention)
+                var settleElapsed = false
+                if let since = eph.stableSince {
+                    let elapsed = now.timeIntervalSince(since)
+                    if elapsed >= requiredSettle {
+                        settleElapsed = true
+                    } else {
+                        let rem = requiredSettle - elapsed
+                        nextSettleDelay = nextSettleDelay.map { min($0, rem) } ?? rem
+                    }
+                }
+                let fallbackOrigin = eph.lastBackgroundCheckAt ?? parseISO(startedISO) ?? .distantPast
+                let fallbackDue = (bgBadge == nil && now.timeIntervalSince(fallbackOrigin) >= config.backgroundPollInterval)
+
+                let shouldPeek = badgeTransitionedToReady
+                    || readyRecheckDue
+                    || inProgressCleared
+                    || attentionCleared
+                    || settleElapsed
+                    || sawLogTurnDone
+                    || fallbackDue
+                if !shouldPeek {
+                    continue
+                }
+
+                eph.lastBackgroundCheckAt = now
+                eph.lastCheckedBadge = bgBadge
+                if bgBadge == nil {
+                    eph.sawInProgressBadge = false
+                }
+                stateLock.lock()
+                ephemeral[tid] = eph
+                stateLock.unlock()
+
+                guard driver.openChat(pid: pid, title: task.chatTitle) else { continue }
+                didSwitchChat = true
+                currentWindowTitle = task.chatTitle
+            }
+
             let snap = driver.snapshotChat(pid: pid)
-            guard snap.windowTitle == task.chatTitle else { continue }
+            if isAwaitingAutoTitle || isRelocatingAutoTitle {
+                guard snap.hasWindow else { continue }
+                let winTitle = snap.windowTitle ?? ""
+                if !winTitle.isEmpty,
+                   !GeminiAXSelectors.newChatTitles.contains(winTitle) {
+                    if eph.preExistingTitles.contains(winTitle) {
+                        // Never hijack an unrelated pre-existing chat if the window switched away from 'New chat'.
+                        continue
+                    }
+                    if (eph.preExistingTitles.isEmpty || isRelocatingAutoTitle) && !TranscriptDiff.promptAppearedAfterBaseline(
+                        baselineBlocks: eph.baselineBlocks,
+                        currentBlocks: snap.blocks,
+                        sentPrompt: task.prompt
+                    ) {
+                        continue
+                    }
+                    eph.awaitingAutoTitle = false
+                    eph.autoTitleWaitSince = nil
+                    stateLock.lock()
+                    ephemeral[tid] = eph
+                    stateLock.unlock()
+                    hasUnnamedDirect = hasUnnamedDirectNewChat()
+                    currentWindowTitle = winTitle
+                    if winTitle != task.chatTitle {
+                        updateTask(tid) { t in
+                            t.chatTitle = winTitle
+                        }
+                    }
+                } else if isRelocatingAutoTitle {
+                    continue
+                }
+            } else {
+                guard snap.windowTitle == task.chatTitle else { continue }
+            }
+
+            let activeWindowTitle = snap.windowTitle ?? task.chatTitle
+            let badge = badgesByTitle[activeWindowTitle] ?? badgesByTitle[task.chatTitle] ?? nil
+            if badge == .inProgress {
+                eph.sawInProgressBadge = true
+            }
+            eph.lastCheckedBadge = badge
 
             if let card = snap.confirmationCard {
+                stateLock.lock()
+                ephemeral[tid] = eph
+                stateLock.unlock()
                 transitionToNeedsAttention(tid: tid, reason: card)
                 continue
             }
             if badge == .needsAttention {
+                stateLock.lock()
+                ephemeral[tid] = eph
+                stateLock.unlock()
                 transitionToNeedsAttention(tid: tid, reason: "sidebar_needs_attention")
                 continue
             }
@@ -509,15 +862,9 @@ public final class TaskCoordinator: @unchecked Sendable {
                     t.attentionReason = nil
                     t.progressMessage = "Resumed after user confirmation"
                 }
-                stateLock.lock()
-                ephemeral[tid]?.stableSince = nil
-                ephemeral[tid]?.lastCandidate = nil
-                stateLock.unlock()
+                eph.stableSince = nil
+                eph.lastCandidate = nil
             }
-
-            stateLock.lock()
-            var eph = ephemeral[tid] ?? EphemeralState()
-            stateLock.unlock()
 
             let candidate = TranscriptDiff.extractReply(
                 baselineBlocks: eph.baselineBlocks,
@@ -529,15 +876,21 @@ public final class TaskCoordinator: @unchecked Sendable {
             if !snap.isBusy && !candidate.isEmpty && (eph.sawDone || snap.hasCopyButton) {
                 if eph.lastCandidate == candidate {
                     if let since = eph.stableSince {
-                        if now.timeIntervalSince(since) >= config.settleSeconds {
+                        let elapsed = now.timeIntervalSince(since)
+                        if elapsed >= requiredSettle {
                             shouldComplete = true
+                        } else {
+                            let rem = requiredSettle - elapsed
+                            nextSettleDelay = nextSettleDelay.map { min($0, rem) } ?? rem
                         }
                     } else {
                         eph.stableSince = now
+                        nextSettleDelay = nextSettleDelay.map { min($0, requiredSettle) } ?? requiredSettle
                     }
                 } else {
                     eph.lastCandidate = candidate
                     eph.stableSince = now
+                    nextSettleDelay = nextSettleDelay.map { min($0, requiredSettle) } ?? requiredSettle
                 }
             } else {
                 eph.stableSince = nil
@@ -548,8 +901,40 @@ public final class TaskCoordinator: @unchecked Sendable {
             stateLock.unlock()
 
             if shouldComplete {
+                var finalTitle: String?
+                if let desired = task.desiredChatTitle {
+                    let currentTitle = snap.windowTitle ?? task.chatTitle
+                    if GeminiAXSelectors.newChatTitles.contains(currentTitle) {
+                        let waitOrigin = eph.autoTitleWaitSince ?? now
+                        if eph.autoTitleWaitSince == nil {
+                            eph.autoTitleWaitSince = waitOrigin
+                        }
+                        let waited = now.timeIntervalSince(waitOrigin)
+                        if waited < config.autoTitleWaitTimeout {
+                            let rem = min(config.pollInterval, config.autoTitleWaitTimeout - waited)
+                            nextSettleDelay = nextSettleDelay.map { min($0, rem) } ?? rem
+                            stateLock.lock()
+                            ephemeral[tid] = eph
+                            stateLock.unlock()
+                            continue
+                        }
+                        if !currentTitle.isEmpty {
+                            finalTitle = currentTitle
+                        }
+                    } else if currentTitle != desired {
+                        finalTitle = driver.renameConversation(pid: pid, from: currentTitle, to: desired) ?? currentTitle
+                        if let finalTitle, finalTitle != currentTitle {
+                            renamedTitles[currentTitle] = finalTitle
+                            currentWindowTitle = finalTitle
+                        }
+                    } else {
+                        finalTitle = desired
+                    }
+                }
                 let completed = updateTask(tid) { t in
                     guard t.status == .running || t.status == .needsAttention else { return }
+                    if let finalTitle { t.chatTitle = finalTitle }
+                    t.desiredChatTitle = nil
                     t.status = .completed
                     t.reply = candidate
                     t.attentionReason = nil
@@ -561,18 +946,29 @@ public final class TaskCoordinator: @unchecked Sendable {
                 }
             }
         }
+
+        if let delay = nextSettleDelay {
+            scheduleSettleCheck(after: delay)
+        }
     }
 
-    private func dispatchQueuedTasks(pid: pid_t) {
+    private func dispatchQueuedTasks(pid: pid_t, didSwitchChat: inout Bool) {
         stateLock.lock()
-        let all = Array(tasks.values).sorted { $0.createdAt < $1.createdAt }
-        var busyChats = Set(all.filter { $0.status == .dispatching || $0.status == .running || $0.status == .needsAttention }.map(\.chatTitle))
+        let all = orderedTasksLocked()
+        var busyChats = Set<String>()
+        for t in all where t.status == .dispatching || t.status == .running || t.status == .needsAttention {
+            busyChats.insert(t.chatTitle)
+            if let desired = t.desiredChatTitle {
+                busyChats.insert(desired)
+            }
+        }
         let queued = all.filter { $0.status == .queued }
         stateLock.unlock()
         guard !queued.isEmpty else { return }
 
         let chatList = driver.listChats(pid: pid)
         let existingChats = Set(chatList.chats.map(\.title))
+        var hasPendingUnnamedDirectNewChat = hasUnnamedDirectNewChat()
 
         func failOrRetryPreDispatch(tid: String, reason: String, message: String) {
             let updated = updateTask(tid) { t in
@@ -591,12 +987,17 @@ public final class TaskCoordinator: @unchecked Sendable {
         }
 
         for task in queued {
+            if hasPendingUnnamedDirectNewChat {
+                // Do not switch Gemini.app away from an unnamed 'New chat' window while it awaits its auto-title.
+                break
+            }
             let tid = task.taskId
             var targetChat = task.chatTitle
             if busyChats.contains(targetChat) { continue }
 
             // Create chat on demand if it doesn't exist yet
             var workspaceAttached = false
+            var isDirectNewChat = false
             if !existingChats.contains(targetChat) {
                 guard task.createIfMissing else {
                     let failed = updateTask(tid) { t in
@@ -607,45 +1008,76 @@ public final class TaskCoordinator: @unchecked Sendable {
                     if let failed { notifyTerminal(failed) }
                     continue
                 }
-                switch driver.createConversation(
-                    pid: pid,
-                    title: targetChat,
-                    mode: task.mode,
-                    workspace: task.workspace,
-                    timeout: 35.0
-                ) {
-                case .success(let actualTitle):
-                    targetChat = actualTitle
-                    workspaceAttached = (task.mode == .task && task.workspace != nil)
-                    updateTask(tid) { t in
-                        t.chatTitle = actualTitle
+                if driver.prefersDirectNewChat {
+                    // Wait until any in-flight direct new chat receives its auto-title so two
+                    // concurrent new chats never clobber each other's 'New chat' window.
+                    if hasPendingUnnamedDirectNewChat { continue }
+                    // Fast path: open a fresh New Chat composer, set mode + workspace, and
+                    // submit the user's real prompt directly (skipping the dummy READY turn).
+                    switch driver.prepareNewConversation(pid: pid, mode: task.mode, workspace: task.workspace) {
+                    case .success:
+                        isDirectNewChat = true
+                        didSwitchChat = true
+                        workspaceAttached = (task.mode == .task && task.workspace != nil)
+                    case .failure(let err):
+                        if err.code.hasPrefix("folder_permission_required") {
+                            emit(.needsAttention(taskId: tid, chatTitle: targetChat, reason: err.code))
+                        }
+                        let failed = updateTask(tid) { t in
+                            t.status = .failed
+                            t.error = err.code
+                            t.progressMessage = err.message
+                            t.completedAt = AppConstants.nowISO()
+                        }
+                        if let failed { notifyTerminal(failed) }
+                        continue
                     }
-                case .failure(let err):
-                    if err.code.hasPrefix("folder_permission_required") {
-                        emit(.needsAttention(taskId: tid, chatTitle: targetChat, reason: err.code))
+                } else {
+                    switch driver.createConversation(
+                        pid: pid,
+                        title: targetChat,
+                        mode: task.mode,
+                        workspace: task.workspace,
+                        timeout: 35.0
+                    ) {
+                    case .success(let actualTitle):
+                        targetChat = actualTitle
+                        didSwitchChat = true
+                        workspaceAttached = (task.mode == .task && task.workspace != nil)
+                        updateTask(tid) { t in
+                            t.chatTitle = actualTitle
+                        }
+                    case .failure(let err):
+                        if err.code.hasPrefix("folder_permission_required") {
+                            emit(.needsAttention(taskId: tid, chatTitle: targetChat, reason: err.code))
+                        }
+                        let failed = updateTask(tid) { t in
+                            t.status = .failed
+                            t.error = err.code
+                            t.progressMessage = err.message
+                            t.completedAt = AppConstants.nowISO()
+                        }
+                        if let failed { notifyTerminal(failed) }
+                        continue
                     }
-                    let failed = updateTask(tid) { t in
-                        t.status = .failed
-                        t.error = err.code
-                        t.progressMessage = err.message
-                        t.completedAt = AppConstants.nowISO()
-                    }
-                    if let failed { notifyTerminal(failed) }
-                    continue
                 }
             }
 
-            guard driver.openChat(pid: pid, title: targetChat) else {
-                if !chatList.hasWindow {
-                    failOrRetryPreDispatch(tid: tid, reason: "window_not_found", message: DriverError.windowNotFound.message)
-                } else {
-                    failOrRetryPreDispatch(
-                        tid: tid,
-                        reason: "chat_open_failed",
-                        message: "Failed to open Gemini.app conversation '\(targetChat)'."
-                    )
+            if !isDirectNewChat {
+                let wasOpen = (driver.activeChatTitle(pid: pid) == targetChat)
+                guard driver.openChat(pid: pid, title: targetChat) else {
+                    if !chatList.hasWindow {
+                        failOrRetryPreDispatch(tid: tid, reason: "window_not_found", message: DriverError.windowNotFound.message)
+                    } else {
+                        failOrRetryPreDispatch(
+                            tid: tid,
+                            reason: "chat_open_failed",
+                            message: "Failed to open Gemini.app conversation '\(targetChat)'."
+                        )
+                    }
+                    continue
                 }
-                continue
+                if !wasOpen { didSwitchChat = true }
             }
             let preSnap = driver.snapshotChat(pid: pid)
             if !preSnap.hasWindow {
@@ -655,7 +1087,7 @@ public final class TaskCoordinator: @unchecked Sendable {
             if preSnap.isBusy || preSnap.confirmationCard != nil {
                 continue
             }
-            if preSnap.windowTitle != targetChat {
+            if !isDirectNewChat && preSnap.windowTitle != targetChat {
                 failOrRetryPreDispatch(
                     tid: tid,
                     reason: "chat_open_failed",
@@ -695,18 +1127,32 @@ public final class TaskCoordinator: @unchecked Sendable {
                 }
             }
 
-            // Persist status=.dispatching BEFORE pressing Send so crashes never double-send
+            // Persist status=.dispatching and baselineBlocks BEFORE pressing Send
+            // so daemon crashes/restarts never double-send or lose reply diff context.
             updateTask(tid) { t in
                 guard t.status == .queued else { return }
                 t.status = .dispatching
                 t.attempts += 1
                 t.dispatchedAt = AppConstants.nowISO()
+                t.baselineBlocks = preSnap.blocks
+                if isDirectNewChat {
+                    t.desiredChatTitle = targetChat
+                }
             }
             stateLock.lock()
-            ephemeral[tid] = EphemeralState(baselineBlocks: preSnap.blocks)
+            ephemeral[tid] = EphemeralState(
+                baselineBlocks: preSnap.blocks,
+                lastBackgroundCheckAt: Date(),
+                awaitingAutoTitle: isDirectNewChat,
+                preExistingTitles: isDirectNewChat ? existingChats : []
+            )
             stateLock.unlock()
 
-            logTailer.snapshot()
+            // Only snapshot the shared log tailer when no other chat is actively running
+            // so we never discard unread log events belonging to an in-flight sibling task.
+            if busyChats.isEmpty {
+                logTailer.snapshot()
+            }
             let submitRes = driver.submitPrompt(pid: pid, prompt: task.prompt)
             switch submitRes {
             case .submitted:
@@ -716,9 +1162,14 @@ public final class TaskCoordinator: @unchecked Sendable {
                     t.progressMessage = "Submitted to Gemini.app"
                 }
                 busyChats.insert(targetChat)
+                if isDirectNewChat { hasPendingUnnamedDirectNewChat = true }
             case .preSubmitFailure(let reason):
+                stateLock.lock()
+                ephemeral[tid]?.awaitingAutoTitle = false
+                stateLock.unlock()
                 let updated = updateTask(tid) { t in
                     guard t.status == .dispatching else { return }
+                    t.desiredChatTitle = nil
                     if t.attempts >= config.maxDispatchRetries {
                         t.status = .failed
                         t.error = reason
@@ -734,6 +1185,7 @@ public final class TaskCoordinator: @unchecked Sendable {
             case .uncertainAfterPress:
                 // Stay in .dispatching with zero auto-repress
                 busyChats.insert(targetChat)
+                if isDirectNewChat { hasPendingUnnamedDirectNewChat = true }
             }
         }
     }
@@ -810,12 +1262,31 @@ public final class TaskCoordinator: @unchecked Sendable {
             return
         }
         let decoder = JSONDecoder()
+        var loaded: [TaskRecord] = []
         for file in files where file.pathExtension == "json" && !file.lastPathComponent.hasPrefix(".") {
             guard let data = try? Data(contentsOf: file),
                   let rec = try? decoder.decode(TaskRecord.self, from: data) else {
                 continue
             }
+            loaded.append(rec)
+        }
+        loaded.sort { a, b in
+            if a.createdAt != b.createdAt { return a.createdAt < b.createdAt }
+            return a.taskId < b.taskId
+        }
+        for rec in loaded {
             tasks[rec.taskId] = rec
+            nextSequence &+= 1
+            taskSequence[rec.taskId] = nextSequence
+            if rec.status.isActive {
+                let awaiting = (rec.desiredChatTitle != nil && rec.chatTitle == rec.desiredChatTitle)
+                if rec.baselineBlocks != nil || awaiting {
+                    ephemeral[rec.taskId] = EphemeralState(
+                        baselineBlocks: rec.baselineBlocks ?? [],
+                        awaitingAutoTitle: awaiting
+                    )
+                }
+            }
         }
     }
 
@@ -840,22 +1311,40 @@ public final class TaskCoordinator: @unchecked Sendable {
 
     private func pruneOldTasks() {
         stateLock.lock()
-        let terminal = tasks.values.filter { $0.status.isTerminal }.sorted { $0.createdAt < $1.createdAt }
+        let terminal = orderedTasksLocked().filter { $0.status.isTerminal }
         guard terminal.count > AppConstants.maxRetainedTasks else {
             stateLock.unlock()
             return
         }
         let toRemove = terminal.prefix(terminal.count - AppConstants.maxRetainedTasks)
+        var removedIds = Set<String>()
         for rec in toRemove {
             tasks.removeValue(forKey: rec.taskId)
+            taskSequence.removeValue(forKey: rec.taskId)
+            removedIds.insert(rec.taskId)
             try? FileManager.default.removeItem(at: tasksDir.appendingPathComponent("\(rec.taskId).json"))
         }
+        let survivingIds = Set(tasks.keys)
         stateLock.unlock()
+
+        guard !removedIds.isEmpty,
+              let idemFiles = try? FileManager.default.contentsOfDirectory(at: idemDir, includingPropertiesForKeys: nil) else {
+            return
+        }
+        let decoder = JSONDecoder()
+        for file in idemFiles where file.pathExtension == "json" {
+            guard let data = try? Data(contentsOf: file),
+                  let obj = try? decoder.decode([String: String].self, from: data),
+                  let refId = obj["taskId"] else {
+                continue
+            }
+            if removedIds.contains(refId) || !survivingIds.contains(refId) {
+                try? FileManager.default.removeItem(at: file)
+            }
+        }
     }
 
     private func parseISO(_ iso: String) -> Date? {
-        let fmt = ISO8601DateFormatter()
-        fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return fmt.date(from: iso) ?? ISO8601DateFormatter().date(from: iso)
+        AppConstants.parseISO(iso)
     }
 }
