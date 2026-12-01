@@ -1101,6 +1101,63 @@ runTest("TaskCoordinator emits needsAttention on createConversation folder_permi
     check(driver.submitted.count == 1, "Expected prompt submitted")
 }
 
+runTest("agy-gemini context-mcp default discovery supports GEMINI.md and falls back to AGENTS.md") {
+    let dir = makeTempDir("ag_ctx_rules_fallback")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let geminiDir = dir.appendingPathComponent(".gemini", isDirectory: true)
+    try FileManager.default.createDirectory(at: geminiDir, withIntermediateDirectories: true)
+    let agentsFile = geminiDir.appendingPathComponent("AGENTS.md")
+    let geminiFile = geminiDir.appendingPathComponent("GEMINI.md")
+
+    let exeDir = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.deletingLastPathComponent()
+    let bin = exeDir.appendingPathComponent("agy-gemini")
+
+    func callGetAgentsMd() throws -> (text: String, isError: Bool) {
+        let p = Process()
+        p.executableURL = bin
+        p.arguments = ["context-mcp"]
+        var env = ProcessInfo.processInfo.environment
+        env["HOME"] = dir.path
+        env.removeValue(forKey: "GEMINI_AGENTS_PATH")
+        env["GEMINI_SKILLS_DIRS"] = dir.path
+        env.removeValue(forKey: "GEMINI_SKILLS_CONFIG")
+        p.environment = env
+        let inP = Pipe(), outP = Pipe(), errP = Pipe()
+        p.standardInput = inP; p.standardOutput = outP; p.standardError = errP
+        try p.run()
+        let req: [String: Any] = ["jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": ["name": "get_agents_md", "arguments": [String: Any]()]]
+        var d = try JSONSerialization.data(withJSONObject: req)
+        d.append(0x0A)
+        inP.fileHandleForWriting.write(d)
+        try? inP.fileHandleForWriting.close()
+        let out = outP.fileHandleForReading.readDataToEndOfFile()
+        _ = errP.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        let obj = (try? JSONSerialization.jsonObject(with: out)) as? [String: Any]
+        let res = obj?["result"] as? [String: Any]
+        let text = ((res?["content"] as? [[String: Any]])?.first)?["text"] as? String ?? ""
+        return (text, (res?["isError"] as? Bool) == true)
+    }
+
+    // 1. Neither file present -> error mentioning both filenames
+    let missingRes = try callGetAgentsMd()
+    check(missingRes.isError && missingRes.text.contains("GEMINI.md") && missingRes.text.contains("AGENTS.md"),
+          "Expected error mentioning GEMINI.md and AGENTS.md when neither exists, got: \(missingRes)")
+
+    // 2. Only AGENTS.md present -> fallback loads AGENTS.md
+    try "Agents fallback rules\n".write(to: agentsFile, atomically: true, encoding: .utf8)
+    let fallbackRes = try callGetAgentsMd()
+    check(!fallbackRes.isError && fallbackRes.text == "Agents fallback rules\n",
+          "Expected AGENTS.md fallback content, got: \(fallbackRes)")
+
+    // 3. Both GEMINI.md and AGENTS.md present -> GEMINI.md takes precedence
+    try "Gemini primary rules\n".write(to: geminiFile, atomically: true, encoding: .utf8)
+    let primaryRes = try callGetAgentsMd()
+    check(!primaryRes.isError && primaryRes.text == "Gemini primary rules\n",
+          "Expected GEMINI.md to take precedence over AGENTS.md, got: \(primaryRes)")
+}
+
 runTest("Security hardening: SKILL.md symlink escape, symlinked oversized AGENTS.md, CLI flag and label validation") {
     let dir = makeTempDir("ag_sec_hard")
     defer { try? FileManager.default.removeItem(at: dir) }

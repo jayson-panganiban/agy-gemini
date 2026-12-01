@@ -2,7 +2,7 @@ import AgyGeminiCore
 import Darwin
 import Foundation
 
-/// Pure Swift stdlib-only stdio JSON-RPC 2.0 MCP server exposing global Gemini AGENTS.md and installed skills.
+/// Pure Swift stdlib-only stdio JSON-RPC 2.0 MCP server exposing global Gemini rules (GEMINI.md / AGENTS.md) and installed skills.
 final class ContextMcpStdioServer {
     static let serverName = "gemini-context"
     static let serverVersion = AppConstants.version
@@ -43,7 +43,7 @@ final class ContextMcpStdioServer {
     private static let tools: [[String: Any]] = [
         [
             "name": "get_agents_md",
-            "description": "Read the global Gemini AGENTS.md rules and engineering protocol.",
+            "description": "Read the global Gemini rules (GEMINI.md or AGENTS.md) and engineering protocol.",
             "inputSchema": [
                 "type": "object",
                 "properties": [String: Any](),
@@ -91,7 +91,7 @@ final class ContextMcpStdioServer {
     private static let prompts: [[String: Any]] = [
         [
             "name": "load_agents_rules",
-            "description": "Load global Gemini AGENTS.md rules into the conversation.",
+            "description": "Load global Gemini rules (GEMINI.md or AGENTS.md) into the conversation.",
             "arguments": [[String: Any]](),
         ],
         [
@@ -203,7 +203,7 @@ final class ContextMcpStdioServer {
                     "prompts": [String: Any](),
                 ],
                 "serverInfo": ["name": Self.serverName, "version": Self.serverVersion],
-                "instructions": "Exposes global Gemini AGENTS.md rules and installed skills. Call get_agents_md when engineering/assessment rules apply, and use list_skills / read_skill to load task-specific skills.",
+                "instructions": "Exposes global Gemini rules (GEMINI.md / AGENTS.md) and installed skills. Call get_agents_md when engineering/assessment rules apply, and use list_skills / read_skill to load task-specific skills.",
             ])
 
         case "ping":
@@ -220,8 +220,8 @@ final class ContextMcpStdioServer {
             var resources: [[String: Any]] = [
                 [
                     "uri": "agents://global",
-                    "name": "Global AGENTS.md",
-                    "description": "Global Gemini engineering and workflow rules (~/.gemini/AGENTS.md)",
+                    "name": "Global GEMINI.md / AGENTS.md",
+                    "description": "Global Gemini engineering and workflow rules (~/.gemini/GEMINI.md or ~/.gemini/AGENTS.md)",
                     "mimeType": "text/markdown",
                 ],
             ]
@@ -486,7 +486,7 @@ final class ContextMcpStdioServer {
             do {
                 let text = try readAgentsFile()
                 return makeResult(id: reqID, result: [
-                    "description": "Global Gemini AGENTS.md rules",
+                    "description": "Global Gemini rules (GEMINI.md / AGENTS.md)",
                     "messages": [["role": "user", "content": ["type": "text", "text": text]]],
                 ])
             } catch {
@@ -520,22 +520,48 @@ final class ContextMcpStdioServer {
         }
     }
 
-    // MARK: - AGENTS.md & Skill Discovery
+    // MARK: - GEMINI.md / AGENTS.md & Skill Discovery
 
     private func expandPath(_ raw: String) -> URL {
-        URL(fileURLWithPath: (raw as NSString).expandingTildeInPath).standardizedFileURL
+        if let home = env["HOME"], !home.isEmpty {
+            if raw == "~" {
+                return URL(fileURLWithPath: home).standardizedFileURL
+            }
+            if raw.hasPrefix("~/") {
+                let rel = String(raw.dropFirst(2))
+                return URL(fileURLWithPath: home).appendingPathComponent(rel).standardizedFileURL
+            }
+        }
+        return URL(fileURLWithPath: (raw as NSString).expandingTildeInPath).standardizedFileURL
     }
 
-    private func agentsPath() -> URL {
-        expandPath(env["GEMINI_AGENTS_PATH"] ?? "~/.gemini/AGENTS.md")
+    private func resolveAgentsFileURL() throws -> URL {
+        let fm = FileManager.default
+        if let override = env["GEMINI_AGENTS_PATH"], !override.isEmpty {
+            let url = expandPath(override).resolvingSymlinksInPath().standardizedFileURL
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {
+                throw ContextError.notFound("Rules file not found at \(url.path)")
+            }
+            return url
+        }
+
+        let candidates = [
+            expandPath("~/.gemini/GEMINI.md"),
+            expandPath("~/.gemini/AGENTS.md"),
+        ]
+        for candidate in candidates {
+            let url = candidate.resolvingSymlinksInPath().standardizedFileURL
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue {
+                return url
+            }
+        }
+        throw ContextError.notFound("Neither GEMINI.md nor AGENTS.md found in ~/.gemini/")
     }
 
     private func readAgentsFile() throws -> String {
-        let url = agentsPath().resolvingSymlinksInPath().standardizedFileURL
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {
-            throw ContextError.notFound("AGENTS.md not found at \(url.path)")
-        }
+        let url = try resolveAgentsFileURL()
         return try readUTF8File(at: url)
     }
 

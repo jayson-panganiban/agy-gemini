@@ -236,7 +236,7 @@ case "mcp":
     exit(rc)
 
 case "context-mcp":
-    // Stateless stdio MCP server exposing global AGENTS.md and installed skills for Gemini.app.
+    // Stateless stdio MCP server exposing global GEMINI.md / AGENTS.md and installed skills for Gemini.app.
     let realOutFD = dup(STDOUT_FILENO)
     guard realOutFD >= 0 else { exit(2) }
     dup2(STDERR_FILENO, STDOUT_FILENO)

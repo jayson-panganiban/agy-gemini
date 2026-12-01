@@ -4,7 +4,7 @@ Native macOS Swift bridge connecting **Antigravity** to **Google Gemini Desktop 
 
 - **Chat mode (`gemini_chat`)** — fast Q&A, mockups, and reviews with optional file attachments (waits for the reply by default).
 - **Task mode (`gemini_task` + `gemini_wait`)** — non-blocking agent tasks with workspace folders, live MCP progress updates, and macOS notifications when `Gemini.app` needs confirmation or finishes.
-- **Optional reverse bridge (`context-mcp`)** — expose your `~/.gemini/AGENTS.md` and local skills to `Gemini.app`.
+- **Optional reverse bridge (`context-mcp`)** — expose your `~/.gemini/GEMINI.md` (or `AGENTS.md`) and local skills to `Gemini.app`.
 
 ```text
 Antigravity ──(stdio MCP)──▶ agy-gemini ──(Unix socket)──▶ AgyGeminiDaemon (menu bar) ──▶ Gemini.app
@@ -137,11 +137,11 @@ Once registered, ask naturally:
 
 </details>
 
-## Optional: Expose `AGENTS.md` & Skills to `Gemini.app`
+## Optional: Expose `GEMINI.md` / `AGENTS.md` & Skills to `Gemini.app`
 
 Add `/path/to/agy-gemini/scripts/context-mcp.sh` as a custom local MCP server in `Gemini.app` (no args) to expose `get_agents_md`, `list_skills`, and `read_skill`:
 
-- **Agents file:** `~/.gemini/AGENTS.md` (override with `GEMINI_AGENTS_PATH`)
+- **Rules file:** `~/.gemini/GEMINI.md` with fallback to `~/.gemini/AGENTS.md` (override with `GEMINI_AGENTS_PATH`)
 - **Skills roots:** When `GEMINI_SKILLS_DIRS` is unset, `scripts/context-mcp.sh` auto-discovers existing `~/.gemini/config/plugins/*/skills`, `~/.agents/skills`, and `~/.gemini/skills` before running `build/agy-gemini context-mcp`.
 - **Custom config:** To use `GEMINI_SKILLS_CONFIG` / `~/.gemini/config/skills.json` (`{"entries": [{"path": "..."}]}`) instead of auto-discovery, run `/path/to/agy-gemini/build/agy-gemini` with args `context-mcp` directly (or set `GEMINI_SKILLS_DIRS`).
 
